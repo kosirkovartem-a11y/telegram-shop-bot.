@@ -1,24 +1,25 @@
+
 import os
-import re
 import logging
+import hmac
 import requests
+
 from flask import Flask, request, jsonify
 
 app = Flask(__name__)
 logging.basicConfig(level=logging.INFO)
 
 # Налаштування
-TOKEN = os.environ.get("BOT_TOKEN", "")
-ADMIN_ID = 8901528133
+TOKEN = os.environ.get("BOT_TOKEN", "").strip()
+SECRET = os.environ.get("WEBHOOK_SECRET", "").strip()
+URL = os.environ.get("RENDER_EXTERNAL_URL", "").rstrip("/")
+
+ADMIN_ID = int(os.environ.get("ADMIN_ID", "8901528133"))
 ADMIN = "rylesi"
 
-URL = os.environ.get("RENDER_EXTERNAL_URL", "").rstrip("/")
-SECRET = os.environ.get("WEBHOOK_SECRET", "")
-PATH = f"/webhook/{SECRET}"
+API = f"https://api.telegram.org/bot{TOKEN}"
 
-API = f"https://api.telegram.org/bot{TOKEN}" if TOKEN else ""
-
-# Ціни ігрової валюти за 1 мільйон
+# Ціни
 PRICES = {
     "01": 8,
     "02": 7,
@@ -29,7 +30,6 @@ PRICES = {
     "07": 9
 }
 
-# Ціни Telegram Stars
 STARS = {
     "100": 70,
     "200": 130,
@@ -37,7 +37,6 @@ STARS = {
     "500": 370
 }
 
-# Тестові позиції каталогу
 SCRIPTS = {
     "apple": ("AHK на яблука", 40),
     "catch": ("AHK на ловлю", 80)
@@ -47,27 +46,33 @@ SCRIPTS = {
 states = {}
 
 
-def tg(method, data):
+# Telegram API
+def tg(method, data=None):
     if not TOKEN:
-        raise RuntimeError("Не задано BOT_TOKEN у Render Environment Variables.")
+        logging.error("BOT_TOKEN відсутній")
+        return {}
 
-    response = requests.post(
-        API + "/" + method,
-        json=data,
-        timeout=20
-    )
-    response.raise_for_status()
+    try:
+        response = requests.post(
+            f"{API}/{method}",
+            json=data or {},
+            timeout=20
+        )
+        result = response.json()
 
-    result = response.json()
-    if not result.get("ok"):
-        raise RuntimeError(result.get("description", "Telegram API error"))
+        if not result.get("ok"):
+            logging.error("Telegram API error: %s", result)
 
-    return result.get("result")
+        return result
+
+    except Exception:
+        logging.exception("Помилка Telegram API")
+        return {}
 
 
-def send(chat, text, markup=None):
+def send(chat_id, text, markup=None):
     data = {
-        "chat_id": chat,
+        "chat_id": chat_id,
         "text": text
     }
 
@@ -77,291 +82,176 @@ def send(chat, text, markup=None):
     return tg("sendMessage", data)
 
 
-def buttons(rows):
+def keyboard(rows):
     return {"inline_keyboard": rows}
 
 
-def main_menu():
+def button(text, callback):
     return {
-        "keyboard": [
-            [{"text": "🛟 Підтримка"}, {"text": "🎮 Ігрова валюта"}],
-            [{"text": "🧩 Скрипти"}, {"text": "📱 Телеграм акаунти"}],
-            [{"text": "🎮 Акаунти Ukr GTA"}, {"text": "⭐ Зірки Telegram"}],
-            [{"text": "🖥 Заміна серійника"}]
-        ],
-        "resize_keyboard": True
+        "text": text,
+        "callback_data": callback
     }
 
 
+def main_menu():
+    return keyboard([
+        [button("🛟 Підтримка", "support")],
+        [button("🎮 Ігрова валюта", "currency")],
+        [button("🧩 Скрипти", "scripts")],
+        [button("📱 Telegram акаунти", "accounts")],
+        [button("🎮 Акаунти Ukr GTA", "ukrgta")],
+        [button("⭐ Зірки Telegram", "stars")],
+        [button("🖥 Заміна серійника", "serial")]
+    ])
+
+
 def back_button():
-    return [[{
-        "text": "🏠 Головне меню",
-        "callback_data": "home"
-    }]]
+    return [button("⬅️ Назад", "home")]
 
 
-def notify(order, user):
-    username = (
-        "@" + user["username"]
-        if user.get("username")
-        else "не вказаний"
-    )
-
-    text = (
-        "🛒 ТЕСТОВА ЗАЯВКА\n\n"
-        + order
-        + f"\n\nПокупець: {user.get('first_name', '')}"
-        + f"\nUsername: {username}"
-        + f"\nID: {user.get('id', 'невідомий')}"
-    )
-
-    tg("sendMessage", {
-        "chat_id": ADMIN_ID,
-        "text": text
-    })
+def notify(text):
+    return send(ADMIN_ID, text)
 
 
 def finish_order(chat, user, order):
-    try:
-        notify(order, user)
-    except Exception:
-        logging.exception("Не вдалося надіслати заявку адміністратору")
-        send(
-            chat,
-            "Не вдалося надіслати заявку адміністратору. "
-            "Перевір, чи адміністратор натиснув /start у боті.",
-            main_menu()
-        )
-        return
+    username = user.get("username")
+    first_name = user.get("first_name", "Користувач")
 
-    states.pop(chat, None)
+    username_text = f"@{username}" if username else "немає"
+
+    message = (
+        "📥 Нова тестова заявка\n\n"
+        f"Ім'я: {first_name}\n"
+        f"Username: {username_text}\n"
+        f"ID: {chat}\n\n"
+        f"{order}"
+    )
+
+    notify(message)
 
     send(
         chat,
-        "✅ Тестову заявку надіслано адміністратору!\n\n"
-        f"Адміністратор: https://t.me/{ADMIN}",
+        "✅ Тестову заявку сформовано.\n"
+        "Оплата не проводилася.\n\n"
+        f"Для зв'язку з адміністратором: https://t.me/{ADMIN}",
         main_menu()
     )
 
+    states.pop(chat, None)
 
+
+# Старт
 def start(chat):
     states.pop(chat, None)
+
     send(
         chat,
-        "Вітаємо у тестовому магазині!\n\nОберіть розділ:",
+        "👋 Вітаємо у магазині!\n\n"
+        "Оберіть потрібний розділ:",
         main_menu()
     )
 
 
-@app.route("/")
-def home():
-    return "Bot is running!"
+# Обробка повідомлень
+def message_handler(message):
+    chat = message["chat"]["id"]
+    user = message.get("from", {})
+    text = message.get("text", "").strip()
 
-
-@app.route(PATH, methods=["POST"])
-def webhook():
-    update = request.get_json(silent=True) or {}
-
-    try:
-        if "message" in update:
-            message(update["message"])
-        elif "callback_query" in update:
-            callback(update["callback_query"])
-    except Exception:
-        logging.exception("Помилка обробки Telegram update")
-
-    return jsonify({"ok": True})
-
-
-def message(m):
-    chat = m["chat"]["id"]
-    user = m.get("from", {})
-    text = (m.get("text") or "").strip()
-
-    if text in ("/start", "🏠 Головне меню"):
+    if text == "/start":
         start(chat)
         return
 
-    if text == "/cancel":
-        states.pop(chat, None)
-        send(chat, "Дію скасовано.", main_menu())
+    if text == "/menu":
+        start(chat)
         return
 
-    # Підтримка
-    if text == "🛟 Підтримка":
-        send(
-            chat,
-            f"🛟 Підтримка\n\nАдміністратор: https://t.me/{ADMIN}",
-            main_menu()
-        )
-        return
-
-    # Ігрова валюта
-    if text == "🎮 Ігрова валюта":
-        rows = [
-            [{
-                "text": f"Сервер {server} — {price} грн / 1 млн",
-                "callback_data": f"server:{server}"
-            }]
-            for server, price in PRICES.items()
-        ]
-        rows += back_button()
-
-        send(chat, "🎮 Оберіть сервер:", buttons(rows))
-        return
-
-    # Скрипти
-    if text == "🧩 Скрипти":
-        rows = [
-            [{
-                "text": f"{name} — {price} грн",
-                "callback_data": f"script:{key}"
-            }]
-            for key, (name, price) in SCRIPTS.items()
-        ]
-
-        rows.append([{
-            "text": "Софт для накрутки грошей — 500 грн (недоступно)",
-            "callback_data": "unavailable:boost"
-        }])
-        rows += back_button()
-
-        send(
-            chat,
-            "🧩 Каталог скриптів\n\n"
-            "Оберіть позицію для тестової заявки:",
-            buttons(rows)
-        )
-        return
-
-    # Telegram акаунти — демонстраційний список
-    if text == "📱 Телеграм акаунти":
-        countries = [
-            ("Колумбія +57", "country:co"),
-            ("США +1", "country:us"),
-            ("Україна +380", "country:ua"),
-            ("Росія +7", "country:ru"),
-            ("Чехія +420", "country:cz")
-        ]
-
-        rows = [
-            [{"text": name, "callback_data": data}]
-            for name, data in countries
-        ]
-        rows += back_button()
-
-        send(
-            chat,
-            "📱 Демонстраційний список країн.\n"
-            "Оформлення замовлень на акаунти не доступне.",
-            buttons(rows)
-        )
-        return
-
-    # Ukraine GTA — демонстраційна картка
-    if text == "🎮 Акаунти Ukr GTA":
-        send(
-            chat,
-            "🎮 Ukraine GTA\n\n"
-            "Нульовий акаунт без 2FA — 300 грн.\n\n"
-            "Це демонстраційна картка. Оформлення замовлень "
-            "на акаунти не доступне.",
-            buttons(back_button())
-        )
-        return
-
-    # Telegram Stars
-    if text == "⭐ Зірки Telegram":
-        rows = [
-            [{
-                "text": f"{qty} Stars — {price} грн",
-                "callback_data": f"stars:{qty}"
-            }]
-            for qty, price in STARS.items()
-        ]
-        rows += back_button()
-
-        send(chat, "⭐ Оберіть кількість Telegram Stars:", buttons(rows))
-        return
-
-    # Серійник — демонстраційне меню
-    if text == "🖥 Заміна серійника":
-        send(
-            chat,
-            "🖥 Демонстраційний розділ\n\n"
-            "Заміна серійника — 100 грн\n"
-            "Серійник + IP — 200 грн\n\n"
-            "Операції зі зміною ідентифікаторів пристрою "
-            "або IP тут не виконуються.",
-            buttons(back_button())
-        )
-        return
-
-    # Введення кількості ігрової валюти
     state = states.get(chat)
 
     if state and state.get("step") == "amount":
-        value = text.replace(",", ".")
+        try:
+            amount = float(text.replace(",", "."))
 
-        if not re.fullmatch(r"\d{1,6}(\.\d{1,3})?", value):
-            send(chat, "Введіть число, наприклад 2 або 2.5.")
-            return
+            if amount <= 0 or amount > 100000:
+                raise ValueError
 
-        amount = float(value)
-
-        if amount <= 0 or amount > 100000:
-            send(chat, "Некоректна кількість. Спробуйте ще раз.")
+        except ValueError:
+            send(chat, "Введіть коректну кількість мільйонів.")
             return
 
         server = state["server"]
-        price = PRICES[server]
-        total = round(amount * price, 2)
+        total = amount * PRICES[server]
 
         states[chat] = {
             "step": "payment",
             "server": server,
             "amount": amount,
-            "price": price,
             "total": total
         }
 
         send(
             chat,
-            f"🎮 Сервер: {server}\n"
+            f"📦 Сервер: {server}\n"
             f"Кількість: {amount:g} млн\n"
-            f"Ціна: {price} грн за 1 млн\n"
+            f"Ціна: {PRICES[server]} грн за 1 млн\n"
             f"Сума: {total:g} грн\n\n"
             "Оберіть тестовий спосіб оплати:",
-            buttons([
-                [{"text": "Банківська картка", "callback_data": "pay:Картка"}],
-                [{"text": "Crypto Bot", "callback_data": "pay:Crypto Bot"}],
-                [{"text": "Telegram Stars", "callback_data": "pay:Telegram Stars"}],
-                [{"text": "Скасувати", "callback_data": "home"}]
+            keyboard([
+                [button("💳 Банківська картка (тест)", "pay:Картка")],
+                [button("🤖 Crypto Bot (тест)", "pay:Crypto Bot")],
+                [button("⭐ Telegram Stars (тест)", "pay:Telegram Stars")],
+                back_button()
             ])
         )
         return
 
-    send(chat, "Оберіть розділ у меню або введіть /start.", main_menu())
+    send(chat, "Оберіть розділ у меню:", main_menu())
 
 
-def callback(c):
-    data = c.get("data", "")
-    user = c.get("from", {})
-    message_data = c.get("message", {})
-    chat = message_data.get("chat", {}).get("id")
+# Обробка кнопок
+def callback_handler(callback):
+    data = callback.get("data", "")
+    user = callback.get("from", {})
+    chat = user.get("id")
+
+    callback_id = callback.get("id")
 
     tg("answerCallbackQuery", {
-        "callback_query_id": c["id"]
+        "callback_query_id": callback_id
     })
 
-    if chat is None:
+    if not chat:
         return
 
     if data == "home":
         start(chat)
         return
 
-    # Вибір сервера
+    if data == "support":
+        send(
+            chat,
+            f"🛟 Підтримка:\nhttps://t.me/{ADMIN}",
+            main_menu()
+        )
+        return
+
+    # Ігрова валюта
+    if data == "currency":
+        rows = []
+
+        for server, price in PRICES.items():
+            rows.append([
+                button(
+                    f"Сервер {server} — {price} грн / 1 млн",
+                    f"server:{server}"
+                )
+            ])
+
+        rows.append(back_button())
+
+        send(chat, "🎮 Оберіть сервер:", keyboard(rows))
+        return
+
     if data.startswith("server:"):
         server = data.split(":", 1)[1]
 
@@ -381,12 +271,12 @@ def callback(c):
         )
         return
 
-    # Вибір тестової оплати
+    # Тестова оплата
     if data.startswith("pay:"):
         state = states.get(chat)
 
         if not state or state.get("step") != "payment":
-            send(chat, "Замовлення застаріло. Почніть знову.", main_menu())
+            send(chat, "Заявка застаріла. Почніть знову.", main_menu())
             return
 
         payment = data.split(":", 1)[1]
@@ -397,13 +287,26 @@ def callback(c):
             f"Кількість: {state['amount']:g} млн\n"
             f"Сума: {state['total']:g} грн\n"
             f"Спосіб оплати: {payment}\n"
-            "Статус оплати: не оплачено, тестовий режим"
+            "Статус: не оплачено, тестовий режим"
         )
 
         finish_order(chat, user, order)
         return
 
     # Скрипти
+    if data == "scripts":
+        send(
+            chat,
+            "🧩 Каталог скриптів:",
+            keyboard([
+                [button("🍎 AHK на яблука — 40 грн", "script:apple")],
+                [button("🎯 AHK на ловлю — 80 грн", "script:catch")],
+                [button("Недоступне ПЗ — 500 грн", "unavailable:boost")],
+                back_button()
+            ])
+        )
+        return
+
     if data.startswith("script:"):
         key = data.split(":", 1)[1]
 
@@ -421,7 +324,68 @@ def callback(c):
         finish_order(chat, user, order)
         return
 
+    # Telegram акаунти — демонстраційний розділ
+    if data == "accounts":
+        send(
+            chat,
+            "📱 Демонстраційний каталог країн:",
+            keyboard([
+                [button("Колумбія +57", "country:co")],
+                [button("США +1", "country:us")],
+                [button("Україна +380", "country:ua")],
+                [button("Росія +7", "country:ru")],
+                [button("Чехія +420", "country:cz")],
+                back_button()
+            ])
+        )
+        return
+
+    if data.startswith("country:"):
+        countries = {
+            "co": "Колумбія +57",
+            "us": "США +1",
+            "ua": "Україна +380",
+            "ru": "Росія +7",
+            "cz": "Чехія +420"
+        }
+
+        code = data.split(":", 1)[1]
+
+        if code in countries:
+            send(
+                chat,
+                f"Вибрано: {countries[code]}\n\n"
+                "Це демонстраційний пункт. "
+                "Замовлення на акаунти не оформлюються.",
+                keyboard([back_button()])
+            )
+        return
+
+    # Ukr GTA — демонстраційний розділ
+    if data == "ukrgta":
+        send(
+            chat,
+            "🎮 Акаунти Ukr GTA\n\n"
+            "Демонстраційна позиція: 300 грн.\n"
+            "Оформлення продажу акаунтів вимкнено.",
+            keyboard([back_button()])
+        )
+        return
+
     # Telegram Stars
+    if data == "stars":
+        rows = []
+
+        for qty, price in STARS.items():
+            rows.append([
+                button(f"{qty} ⭐ — {price} грн", f"stars:{qty}")
+            ])
+
+        rows.append(back_button())
+
+        send(chat, "⭐ Оберіть кількість Stars:", keyboard(rows))
+        return
+
     if data.startswith("stars:"):
         qty = data.split(":", 1)[1]
 
@@ -438,50 +402,88 @@ def callback(c):
         finish_order(chat, user, order)
         return
 
-    # Демонстраційні країни
-    if data.startswith("country:"):
-        countries = {
-            "co": "Колумбія +57",
-            "us": "США +1",
-            "ua": "Україна +380",
-            "ru": "Росія +7",
-            "cz": "Чехія +420"
-        }
-
-        code = data.split(":", 1)[1]
-
-        if code in countries:
-            send(
-                chat,
-                f"Вибрано: {countries[code]}\n\n"
-                "Це демонстраційний пункт. Замовлення на акаунти "
-                "через бота не оформлюються.",
-                buttons(back_button())
-            )
+    # Серійний номер — демонстраційний розділ
+    if data == "serial":
+        send(
+            chat,
+            "🖥 Заміна серійного номера\n\n"
+            "Цей пункт доступний лише як демонстрація. "
+            "Зміна серійних номерів та IP не виконується.",
+            keyboard([back_button()])
+        )
         return
 
-    # Недоступний демонстраційний пункт
     if data.startswith("unavailable:"):
         send(
             chat,
             "Ця позиція недоступна в тестовому боті.",
-            buttons(back_button())
+            keyboard([back_button()])
         )
         return
 
 
-# Встановлення webhook під час запуску
-if TOKEN and URL and SECRET:
-    try:
-        result = tg("setWebhook", {
-            "url": URL + PATH,
-            "allowed_updates": ["message", "callback_query"]
-        })
-        logging.info("Webhook встановлено: %s", result)
-    except Exception:
-        logging.exception("Не вдалося встановити webhook")
-else:
-    logging.warning(
-        "Webhook не встановлено. Перевір BOT_TOKEN, "
-        "RENDER_EXTERNAL_URL і WEBHOOK_SECRET."
+# Перевірка роботи сервера
+@app.route("/", methods=["GET"])
+def index():
+    return "Telegram bot is running!", 200
+
+
+@app.route("/health", methods=["GET"])
+def health():
+    return jsonify({"status": "ok"}), 200
+
+
+# Webhook Telegram
+@app.route("/webhook/<secret>", methods=["POST"])
+def webhook(secret):
+    if not SECRET or not hmac.compare_digest(secret, SECRET):
+        return "Forbidden", 403
+
+    received_secret = request.headers.get(
+        "X-Telegram-Bot-Api-Secret-Token", ""
     )
+
+    if not hmac.compare_digest(received_secret, SECRET):
+        return "Unauthorized", 401
+
+    update = request.get_json(silent=True) or {}
+
+    try:
+        if "message" in update:
+            message_handler(update["message"])
+
+        elif "callback_query" in update:
+            callback_handler(update["callback_query"])
+
+    except Exception:
+        logging.exception("Помилка обробки Telegram update")
+
+    return jsonify({"ok": True}), 200
+
+
+# Автоматичне встановлення webhook
+def setup_webhook():
+    if not TOKEN:
+        logging.error("Не задано BOT_TOKEN у Render Environment")
+        return
+
+    if not SECRET:
+        logging.error("Не задано WEBHOOK_SECRET у Render Environment")
+        return
+
+    if not URL:
+        logging.error("Не задано RENDER_EXTERNAL_URL")
+        return
+
+    webhook_url = f"{URL}/webhook/{SECRET}"
+
+    result = tg("setWebhook", {
+        "url": webhook_url,
+        "secret_token": SECRET,
+        "allowed_updates": ["message", "callback_query"]
+    })
+
+    logging.info("Результат setWebhook: %s", result)
+
+
+setup_webhook()
