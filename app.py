@@ -10,10 +10,15 @@ app = Flask(__name__)
 logging.basicConfig(level=logging.INFO)
 
 TOKEN = os.environ["BOT_TOKEN"]
+ORDERS_TOKEN = os.environ["ORDERS_BOT_TOKEN"]
+
 ADMIN_ID = 8901528133
+ORDERS_CHAT_ID = 8901528133
 ADMIN = "rylesi"
 
 API = f"https://api.telegram.org/bot{TOKEN}"
+ORDERS_API = f"https://api.telegram.org/bot{ORDERS_TOKEN}"
+
 URL = os.environ.get("RENDER_EXTERNAL_URL", "").rstrip("/")
 SECRET = os.environ["WEBHOOK_SECRET"]
 DB_PATH = os.environ.get("DB_PATH", "shop.db")
@@ -163,6 +168,25 @@ def send(chat, text, markup=None):
     return tg("sendMessage", data)
 
 
+def send_order_message(text):
+    response = requests.post(
+        ORDERS_API + "/sendMessage",
+        json={
+            "chat_id": ORDERS_CHAT_ID,
+            "text": text
+        },
+        timeout=20
+    )
+
+    response.raise_for_status()
+    result = response.json()
+
+    if not result.get("ok"):
+        raise RuntimeError(result.get("description"))
+
+    return result.get("result")
+
+
 def inline(rows):
     return {"inline_keyboard": rows}
 
@@ -184,14 +208,15 @@ def notify_admin(order, user):
         else "не вказаний"
     )
 
-    send(
-        ADMIN_ID,
+    message = (
         "🛒 НОВЕ ЗАМОВЛЕННЯ\n\n"
         + order
         + f"\n\nПокупець: {user.get('first_name', '')}"
         + f"\nUsername: {username}"
         + f"\nID: {user.get('id')}"
     )
+
+    send_order_message(message)
 
 
 # =============== MENUS ===============
@@ -344,7 +369,6 @@ def message(m):
 
     state = states.get(chat)
 
-    # Add category
     if state and state.get("step") == "category_name":
         if not is_admin(user):
             states.pop(chat, None)
@@ -370,7 +394,6 @@ def message(m):
             send(chat, "Така категорія вже існує.")
         return
 
-    # Add product name
     if state and state.get("step") == "product_name":
         if not is_admin(user):
             states.pop(chat, None)
@@ -387,7 +410,6 @@ def message(m):
         send(chat, "Введи ціну товару в гривнях:")
         return
 
-    # Add product price
     if state and state.get("step") == "product_price":
         if not is_admin(user):
             states.pop(chat, None)
@@ -426,7 +448,6 @@ def message(m):
         send(chat, "У яку категорію додати товар?", inline(rows))
         return
 
-    # Edit product price
     if state and state.get("step") == "edit_price":
         if not is_admin(user):
             states.pop(chat, None)
@@ -451,7 +472,6 @@ def message(m):
         admin_menu(chat)
         return
 
-    # Edit product name
     if state and state.get("step") == "edit_name":
         if not is_admin(user):
             states.pop(chat, None)
@@ -472,7 +492,6 @@ def message(m):
         admin_menu(chat)
         return
 
-    # Game currency quantity
     if state and state.get("step") == "currency_amount":
         value = text.replace(",", ".")
 
@@ -522,7 +541,6 @@ def callback(c):
         send(chat, f"Адміністратор: https://t.me/{ADMIN}")
         return
 
-    # Protect every admin callback
     if data.startswith(("a:", "savecat:", "del:", "confirmdel:", "edit:")):
         if not is_admin(user):
             send(chat, "⛔ Доступ заборонено.")
@@ -532,19 +550,16 @@ def callback(c):
         admin_menu(chat)
         return
 
-    # Add category
     if data == "a:addcat":
         states[chat] = {"step": "category_name"}
         send(chat, "Введи назву нової категорії:")
         return
 
-    # Start adding product
     if data == "a:addproduct":
         states[chat] = {"step": "product_name"}
         send(chat, "Введи назву товару:")
         return
 
-    # List every product
     if data == "a:list":
         with db() as con:
             products = con.execute("""
@@ -572,7 +587,6 @@ def callback(c):
         send(chat, result[:4000])
         return
 
-    # Edit product
     if data == "a:edit":
         admin_products(chat, "edit")
         return
@@ -603,7 +617,6 @@ def callback(c):
         )
         return
 
-    # Delete product
     if data == "a:delete":
         admin_products(chat, "del")
         return
@@ -633,7 +646,6 @@ def callback(c):
         )
         return
 
-    # Confirm deletion
     if data.startswith("confirmdel:"):
         product_id = int(data.split(":")[1])
 
@@ -651,7 +663,6 @@ def callback(c):
         admin_menu(chat)
         return
 
-    # Save product into category
     if data.startswith("savecat:"):
         state = states.get(chat)
 
@@ -686,13 +697,11 @@ def callback(c):
         admin_menu(chat)
         return
 
-    # Customer opens category
     if data.startswith("cat:"):
         category_id = int(data.split(":")[1])
         product_list(chat, category_id)
         return
 
-    # Customer opens product
     if data.startswith("p:"):
         product_id = int(data.split(":")[1])
 
@@ -724,7 +733,6 @@ def callback(c):
         )
         return
 
-    # Customer orders product
     if data.startswith("order:"):
         product_id = int(data.split(":")[1])
 
