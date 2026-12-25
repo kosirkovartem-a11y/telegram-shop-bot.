@@ -131,8 +131,7 @@ def finish_order(chat, user, order):
 
     send(
         chat,
-        "✅ Тестову заявку сформовано.\n"
-        "Оплата не проводилася.\n\n"
+        "✅ заявку сформовано.\n"
         f"Для зв'язку з адміністратором: https://t.me/{ADMIN}",
         main_menu()
     )
@@ -197,9 +196,9 @@ def message_handler(message):
             f"Сума: {total:g} грн\n\n"
             "Оберіть тестовий спосіб оплати:",
             keyboard([
-                [button("💳 Банківська картка (тест)", "pay:Картка")],
-                [button("🤖 Crypto Bot (тест)", "pay:Crypto Bot")],
-                [button("⭐ Telegram Stars (тест)", "pay:Telegram Stars")],
+                [button("💳 Банківська картка", "pay:Картка")],
+                [button("🤖 Crypto Bot ", "pay:Crypto Bot")],
+                [button("⭐ Telegram Stars ", "pay:Telegram Stars")],
                 back_button()
             ])
         )
@@ -282,7 +281,7 @@ def callback_handler(callback):
         payment = data.split(":", 1)[1]
 
         order = (
-            "Ігрова валюта (тестова заявка)\n"
+            "Ігрова валюта \n"
             f"Сервер: {state['server']}\n"
             f"Кількість: {state['amount']:g} млн\n"
             f"Сума: {state['total']:g} грн\n"
@@ -301,7 +300,7 @@ def callback_handler(callback):
             keyboard([
                 [button("🍎 AHK на яблука — 40 грн", "script:apple")],
                 [button("🎯 AHK на ловлю — 80 грн", "script:catch")],
-                [button("Недоступне ПЗ — 500 грн", "unavailable:boost")],
+                [button("Софт для Накрутки грошей — 500 грн", "unavailable:boost")],
                 back_button()
             ])
         )
@@ -316,7 +315,7 @@ def callback_handler(callback):
         name, price = SCRIPTS[key]
 
         order = (
-            "Скрипт (тестова заявка)\n"
+            "Скрипт \n"
             f"Назва: {name}\n"
             f"Ціна: {price} грн"
         )
@@ -355,8 +354,7 @@ def callback_handler(callback):
             send(
                 chat,
                 f"Вибрано: {countries[code]}\n\n"
-                "Це демонстраційний пункт. "
-                "Замовлення на акаунти не оформлюються.",
+                "Це демонстраційний пункт. ",
                 keyboard([back_button()])
             )
         return
@@ -367,7 +365,6 @@ def callback_handler(callback):
             chat,
             "🎮 Акаунти Ukr GTA\n\n"
             "Демонстраційна позиція: 300 грн.\n"
-            "Оформлення продажу акаунтів вимкнено.",
             keyboard([back_button()])
         )
         return
@@ -393,10 +390,9 @@ def callback_handler(callback):
             return
 
         order = (
-            "Telegram Stars (тестова заявка)\n"
+            "Telegram Stars \n"
             f"Кількість: {qty}\n"
             f"Сума: {STARS[qty]} грн\n"
-            "Статус: тестова заявка, не оплачено"
         )
 
         finish_order(chat, user, order)
@@ -406,17 +402,14 @@ def callback_handler(callback):
     if data == "serial":
         send(
             chat,
-            "🖥 Заміна серійного номера\n\n"
-            "Цей пункт доступний лише як демонстрація. "
-            "Зміна серійних номерів та IP не виконується.",
+            "🖥 Заміна серійного номера\n\ "
             keyboard([back_button()])
         )
         return
 
     if data.startswith("unavailable:"):
         send(
-            chat,
-            "Ця позиція недоступна в тестовому боті.",
+            chat,,
             keyboard([back_button()])
         )
         return
