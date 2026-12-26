@@ -9,7 +9,9 @@ from flask import Flask, request, jsonify
 app = Flask(__name__)
 logging.basicConfig(level=logging.INFO)
 
-# ================= НАСТРОЙКИ =================
+# ==================================================
+# НАСТРОЙКИ
+# ==================================================
 
 TOKEN = os.environ["BOT_TOKEN"]
 ORDERS_TOKEN = os.environ["ORDERS_BOT_TOKEN"]
@@ -33,10 +35,12 @@ PERMISSIONS = {
     "pause": "Остановка заказов"
 }
 
-# ================= БАЗА ДАННЫХ =================
+# ==================================================
+# БАЗА ДАННЫХ
+# ==================================================
 
 def db():
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=30)
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -149,15 +153,17 @@ def init_db():
             ]
 
             for name, price in products:
-                cur.execute(
-                    """INSERT INTO products(category_id,name,price)
-                       SELECT ?,?,?
-                       WHERE NOT EXISTS(
-                           SELECT 1 FROM products
-                           WHERE category_id=? AND name=?
-                       )""",
-                    (currency["id"], name, price, currency["id"], name)
-                )
+                cur.execute("""
+                    INSERT INTO products(category_id,name,price)
+                    SELECT ?,?,?
+                    WHERE NOT EXISTS(
+                        SELECT 1 FROM products
+                        WHERE category_id=? AND name=?
+                    )
+                """, (
+                    currency["id"], name, price,
+                    currency["id"], name
+                ))
 
         if stars:
             products = [
@@ -168,15 +174,17 @@ def init_db():
             ]
 
             for name, price in products:
-                cur.execute(
-                    """INSERT INTO products(category_id,name,price)
-                       SELECT ?,?,?
-                       WHERE NOT EXISTS(
-                           SELECT 1 FROM products
-                           WHERE category_id=? AND name=?
-                       )""",
-                    (stars["id"], name, price, stars["id"], name)
-                )
+                cur.execute("""
+                    INSERT INTO products(category_id,name,price)
+                    SELECT ?,?,?
+                    WHERE NOT EXISTS(
+                        SELECT 1 FROM products
+                        WHERE category_id=? AND name=?
+                    )
+                """, (
+                    stars["id"], name, price,
+                    stars["id"], name
+                ))
 
         cur.execute(
             "UPDATE settings SET value='1' WHERE name='defaults_created'"
@@ -188,15 +196,18 @@ def init_db():
 
 init_db()
 
-# ================= TELEGRAM =================
+# ==================================================
+# TELEGRAM API
+# ==================================================
 
 def tg(method, data=None, bot=API):
     try:
         response = requests.post(
             f"{bot}/{method}",
             json=data or {},
-            timeout=20
+            timeout=25
         )
+
         result = response.json()
 
         if not result.get("ok"):
@@ -224,11 +235,11 @@ def send(chat_id, text, keyboard=None, bot=API):
     return tg("sendMessage", data, bot)
 
 
-def answer_callback(callback_id, text=""):
-    tg("answerCallbackQuery", {
+def answer_callback(callback_id, text="", bot=API):
+    return tg("answerCallbackQuery", {
         "callback_query_id": callback_id,
         "text": text
-    })
+    }, bot)
 
 
 def button(text, data):
@@ -238,7 +249,9 @@ def button(text, data):
     }
 
 
-# ================= АДМИНИСТРАТОРЫ =================
+# ==================================================
+# АДМИНИСТРАТОРЫ
+# ==================================================
 
 def is_admin(user_id):
     if user_id == ADMIN_ID:
@@ -262,11 +275,10 @@ def has_permission(user_id, permission):
         return False
 
     conn = db()
-    row = conn.execute(
-        """SELECT enabled FROM permissions
-           WHERE user_id=? AND permission=?""",
-        (user_id, permission)
-    ).fetchone()
+    row = conn.execute("""
+        SELECT enabled FROM permissions
+        WHERE user_id=? AND permission=?
+    """, (user_id, permission)).fetchone()
     conn.close()
 
     return bool(row and row["enabled"])
@@ -292,13 +304,7 @@ def admin_menu(user_id):
         ])
 
     if has_permission(user_id, "pause"):
-        conn = db()
-        row = conn.execute(
-            "SELECT value FROM settings WHERE name='orders_paused'"
-        ).fetchone()
-        conn.close()
-
-        if row and row["value"] == "1":
+        if orders_paused():
             keyboard.append([
                 button("▶️ Включить заказы", "admin:resume")
             ])
@@ -353,11 +359,10 @@ def show_permissions(chat_id, target):
     keyboard = []
 
     for key, title in PERMISSIONS.items():
-        row = conn.execute(
-            """SELECT enabled FROM permissions
-               WHERE user_id=? AND permission=?""",
-            (target, key)
-        ).fetchone()
+        row = conn.execute("""
+            SELECT enabled FROM permissions
+            WHERE user_id=? AND permission=?
+        """, (target, key)).fetchone()
 
         enabled = bool(row and row["enabled"])
         mark = "✅" if enabled else "❌"
@@ -382,7 +387,9 @@ def show_permissions(chat_id, target):
     )
 
 
-# ================= МАГАЗИН =================
+# ==================================================
+# МАГАЗИН
+# ==================================================
 
 def main_menu(chat_id):
     keyboard = [
@@ -477,17 +484,18 @@ def orders_paused():
     return bool(row and row["value"] == "1")
 
 
-# ================= ЗАКАЗЫ =================
+# ==================================================
+# ЗАКАЗЫ
+# ==================================================
 
 def create_order(user_id, username, product, amount, price):
     conn = db()
 
-    cur = conn.execute(
-        """INSERT INTO orders
-           (user_id,username,product,amount,price,status)
-           VALUES(?,?,?,?,?,'Новая')""",
-        (user_id, username, product, str(amount), price)
-    )
+    cur = conn.execute("""
+        INSERT INTO orders
+        (user_id,username,product,amount,price,status)
+        VALUES(?,?,?,?,?,'Новая')
+    """, (user_id, username, product, str(amount), price))
 
     order_id = cur.lastrowid
 
@@ -581,7 +589,7 @@ def show_orders(chat_id):
     send(chat_id, "📦 <b>Последние заказы:</b>", keyboard)
 
 
-def show_order(chat_id, order_id):
+def show_order(chat_id, order_id, bot=API):
     conn = db()
     order = conn.execute(
         "SELECT * FROM orders WHERE id=?",
@@ -590,7 +598,7 @@ def show_order(chat_id, order_id):
     conn.close()
 
     if not order:
-        send(chat_id, "Заказ не найден.")
+        send(chat_id, "Заказ не найден.", bot=bot)
         return
 
     text = (
@@ -607,11 +615,10 @@ def show_order(chat_id, order_id):
         [button("🆕 Новая", f"status:{order_id}:Новая")],
         [button("🔄 В обработке", f"status:{order_id}:В обработке")],
         [button("✅ Выполнена", f"status:{order_id}:Выполнена")],
-        [button("❌ Отменена", f"status:{order_id}:Отменена")],
-        [button("⬅️ Назад", "admin:orders")]
+        [button("❌ Отменена", f"status:{order_id}:Отменена")]
     ]
 
-    send(chat_id, text, keyboard)
+    send(chat_id, text, keyboard, bot=bot)
 
 
 def update_order_status(order_id, status):
@@ -652,7 +659,9 @@ def update_order_status(order_id, status):
     return True
 
 
-# ================= РАССЫЛКА =================
+# ==================================================
+# РАССЫЛКА
+# ==================================================
 
 def broadcast(chat_id, text):
     conn = db()
@@ -675,7 +684,9 @@ def broadcast(chat_id, text):
     )
 
 
-# ================= СООБЩЕНИЯ =================
+# ==================================================
+# ПОЛЬЗОВАТЕЛИ
+# ==================================================
 
 def save_user(user_id):
     conn = db()
@@ -686,6 +697,10 @@ def save_user(user_id):
     conn.commit()
     conn.close()
 
+
+# ==================================================
+# ОБРАБОТКА СООБЩЕНИЙ ОСНОВНОГО БОТА
+# ==================================================
 
 def handle_message(message):
     chat_id = message["chat"]["id"]
@@ -741,11 +756,10 @@ def handle_message(message):
         )
 
         for permission in PERMISSIONS:
-            conn.execute(
-                """INSERT OR IGNORE INTO permissions
-                   (user_id,permission,enabled) VALUES(?,?,0)""",
-                (target, permission)
-            )
+            conn.execute("""
+                INSERT OR IGNORE INTO permissions
+                (user_id,permission,enabled) VALUES(?,?,0)
+            """, (target, permission))
 
         conn.commit()
         conn.close()
@@ -767,6 +781,10 @@ def handle_message(message):
     if action == "add_category":
         if not has_permission(user_id, "products"):
             states.pop(user_id, None)
+            return
+
+        if not text:
+            send(chat_id, "Название не может быть пустым.")
             return
 
         conn = db()
@@ -794,6 +812,10 @@ def handle_message(message):
             states.pop(user_id, None)
             return
 
+        if not text:
+            send(chat_id, "Введите название товара.")
+            return
+
         states[user_id] = {
             "action": "add_product_price",
             "category_id": state["category_id"],
@@ -817,11 +839,10 @@ def handle_message(message):
             return
 
         conn = db()
-        conn.execute(
-            """INSERT INTO products(category_id,name,price)
-               VALUES(?,?,?)""",
-            (state["category_id"], state["name"], price)
-        )
+        conn.execute("""
+            INSERT INTO products(category_id,name,price)
+            VALUES(?,?,?)
+        """, (state["category_id"], state["name"], price))
         conn.commit()
         conn.close()
 
@@ -896,7 +917,9 @@ def handle_message(message):
         )
 
 
-# ================= КНОПКИ =================
+# ==================================================
+# КНОПКИ ОСНОВНОГО БОТА
+# ==================================================
 
 def handle_callback(callback):
     data = callback.get("data", "")
@@ -980,7 +1003,6 @@ def handle_callback(callback):
         )
         return
 
-    # Проверка доступа к административным действиям
     if data.startswith("admin:") and not is_admin(user_id):
         send(chat_id, "⛔ Нет доступа.")
         return
@@ -990,18 +1012,14 @@ def handle_callback(callback):
         return
 
     if data == "admin:admins":
-        if user_id != ADMIN_ID:
-            return
-
-        show_admins(chat_id)
+        if user_id == ADMIN_ID:
+            show_admins(chat_id)
         return
 
     if data == "admin:addadmin":
-        if user_id != ADMIN_ID:
-            return
-
-        states[user_id] = {"action": "add_admin"}
-        send(chat_id, "Введите Telegram ID нового администратора:")
+        if user_id == ADMIN_ID:
+            states[user_id] = {"action": "add_admin"}
+            send(chat_id, "Введите Telegram ID нового администратора:")
         return
 
     if data.startswith("admin:remove:"):
@@ -1049,21 +1067,19 @@ def handle_callback(callback):
             return
 
         conn = db()
-        row = conn.execute(
-            """SELECT enabled FROM permissions
-               WHERE user_id=? AND permission=?""",
-            (target, permission)
-        ).fetchone()
+        row = conn.execute("""
+            SELECT enabled FROM permissions
+            WHERE user_id=? AND permission=?
+        """, (target, permission)).fetchone()
 
         new_value = 0 if row and row["enabled"] else 1
 
-        conn.execute(
-            """INSERT INTO permissions(user_id,permission,enabled)
-               VALUES(?,?,?)
-               ON CONFLICT(user_id,permission)
-               DO UPDATE SET enabled=excluded.enabled""",
-            (target, permission, new_value)
-        )
+        conn.execute("""
+            INSERT INTO permissions(user_id,permission,enabled)
+            VALUES(?,?,?)
+            ON CONFLICT(user_id,permission)
+            DO UPDATE SET enabled=excluded.enabled
+        """, (target, permission, new_value))
 
         conn.commit()
         conn.close()
@@ -1335,28 +1351,77 @@ def handle_callback(callback):
         return
 
 
-# ================= WEBHOOK =================
+# ==================================================
+# ОБРАБОТКА КНОПОК ВТОРОГО БОТА
+# ==================================================
+
+def handle_orders_callback(callback):
+    user_id = callback["from"]["id"]
+    chat_id = callback["message"]["chat"]["id"]
+    data = callback.get("data", "")
+
+    answer_callback(callback["id"], bot=ORDERS_API)
+
+    # Управлять заказами может только главный администратор
+    if user_id != ADMIN_ID:
+        send(chat_id, "⛔ Нет доступа.", bot=ORDERS_API)
+        return
+
+    if data.startswith("order:"):
+        order_id = int(data.split(":")[1])
+        show_order(chat_id, order_id, bot=ORDERS_API)
+        return
+
+    if data.startswith("status:"):
+        parts = data.split(":", 2)
+
+        if len(parts) != 3:
+            return
+
+        order_id = int(parts[1])
+        status = parts[2]
+
+        if update_order_status(order_id, status):
+            send(
+                chat_id,
+                f"✅ Статус заказа №{order_id} изменён.",
+                bot=ORDERS_API
+            )
+            show_order(chat_id, order_id, bot=ORDERS_API)
+
+
+def handle_orders_message(message):
+    chat_id = message["chat"]["id"]
+    text = message.get("text", "")
+
+    if text == "/start":
+        send(
+            chat_id,
+            "📦 <b>Бот уведомлений о заказах работает.</b>\n\n"
+            "Новые заказы будут приходить сюда.",
+            bot=ORDERS_API
+        )
+
+
+# ==================================================
+# WEBHOOK ОСНОВНОГО БОТА
+# ==================================================
 
 @app.route("/", methods=["GET"])
 def index():
-    return "Bot is running!"
+    return "Bot is running!", 200
 
 
 @app.route("/webhook", methods=["POST"])
 @app.route("/webhook/<secret_path>", methods=["POST"])
 def webhook(secret_path=None):
 
-    # Проверяем секрет в адресе и заголовке
-    if SECRET:
-        if secret_path != SECRET:
-            return jsonify({"ok": False}), 403
+    if SECRET and secret_path != SECRET:
+        logging.warning("Main webhook: invalid URL secret")
+        return jsonify({"ok": False}), 403
 
-        received = request.headers.get(
-            "X-Telegram-Bot-Api-Secret-Token", ""
-        )
-
-        if received != SECRET:
-            return jsonify({"ok": False}), 403
+    if not SECRET and secret_path is not None:
+        return jsonify({"ok": False}), 403
 
     update = request.get_json(silent=True) or {}
 
@@ -1368,28 +1433,81 @@ def webhook(secret_path=None):
             handle_callback(update["callback_query"])
 
     except Exception:
-        logging.exception("Webhook error")
+        logging.exception("Main webhook error")
 
-    return jsonify({"ok": True})
+    return jsonify({"ok": True}), 200
 
 
-# ================= ЗАПУСК =================
+# ==================================================
+# WEBHOOK ВТОРОГО БОТА
+# ==================================================
+
+@app.route("/orders-webhook", methods=["POST"])
+@app.route("/orders-webhook/<secret_path>", methods=["POST"])
+def orders_webhook(secret_path=None):
+
+    if SECRET and secret_path != SECRET:
+        logging.warning("Orders webhook: invalid URL secret")
+        return jsonify({"ok": False}), 403
+
+    if not SECRET and secret_path is not None:
+        return jsonify({"ok": False}), 403
+
+    update = request.get_json(silent=True) or {}
+
+    try:
+        if "message" in update:
+            handle_orders_message(update["message"])
+
+        elif "callback_query" in update:
+            handle_orders_callback(update["callback_query"])
+
+    except Exception:
+        logging.exception("Orders webhook error")
+
+    return jsonify({"ok": True}), 200
+
+
+# ==================================================
+# РЕГИСТРАЦИЯ ОБОИХ WEBHOOK
+# ==================================================
+
+def setup_webhooks():
+    if not URL:
+        logging.error("RENDER_EXTERNAL_URL не задан!")
+        return
+
+    if SECRET:
+        main_url = URL + "/webhook/" + SECRET
+        orders_url = URL + "/orders-webhook/" + SECRET
+    else:
+        main_url = URL + "/webhook"
+        orders_url = URL + "/orders-webhook"
+
+    main_result = tg("setWebhook", {
+        "url": main_url,
+        "allowed_updates": ["message", "callback_query"]
+    }, API)
+
+    logging.info("Main webhook setup: %s", main_result)
+
+    orders_result = tg("setWebhook", {
+        "url": orders_url,
+        "allowed_updates": ["message", "callback_query"]
+    }, ORDERS_API)
+
+    logging.info("Orders webhook setup: %s", orders_result)
+
+
+# Вызывается и при запуске через Gunicorn
+setup_webhooks()
+
+
+# ==================================================
+# ЗАПУСК
+# ==================================================
 
 if __name__ == "__main__":
-
-    if URL:
-        webhook_url = URL + "/webhook"
-
-        if SECRET:
-            webhook_url += "/" + SECRET
-
-        result = tg("setWebhook", {
-            "url": webhook_url,
-            "secret_token": SECRET
-        })
-
-        logging.info("Webhook setup: %s", result)
-
     port = int(os.environ.get("PORT", 10000))
 
     app.run(
