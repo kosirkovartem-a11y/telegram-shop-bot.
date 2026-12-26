@@ -3,6 +3,7 @@ import os
 import re
 import sqlite3
 import logging
+import time
 import requests
 from flask import Flask, request, jsonify
 
@@ -61,6 +62,14 @@ def init_db():
             )
         """)
 
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS users (
+                chat_id INTEGER PRIMARY KEY,
+                first_name TEXT DEFAULT '',
+                username TEXT DEFAULT ''
+            )
+        """)
+
         columns = [
             row["name"]
             for row in con.execute(
@@ -74,7 +83,7 @@ def init_db():
                 ADD COLUMN kind TEXT NOT NULL DEFAULT 'normal'
             """)
 
-        # Перевод старых названий категорий
+        # Старые названия категорий
         migrations = [
             ("Ігрова валюта", "Игровая валюта"),
             ("Telegram Stars", "Звёзды Telegram")
@@ -96,6 +105,12 @@ def init_db():
                     "UPDATE categories SET name = ? WHERE id = ?",
                     (new_name, old_category["id"])
                 )
+
+        # Заказы включены по умолчанию
+        con.execute("""
+            INSERT OR IGNORE INTO app_settings(key, value)
+            VALUES ('orders_enabled', '1')
+        """)
 
         initialized = con.execute(
             "SELECT value FROM app_settings WHERE key = 'defaults_created'"
@@ -182,6 +197,49 @@ def init_db():
 init_db()
 
 
+# =============== SETTINGS ===============
+
+def get_setting(key, default=""):
+    with db() as con:
+        row = con.execute(
+            "SELECT value FROM app_settings WHERE key = ?",
+            (key,)
+        ).fetchone()
+
+    return row["value"] if row else default
+
+
+def set_setting(key, value):
+    with db() as con:
+        con.execute("""
+            INSERT INTO app_settings(key, value)
+            VALUES (?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+        """, (key, str(value)))
+
+
+def orders_enabled():
+    return get_setting("orders_enabled", "1") == "1"
+
+
+def save_user(chat, user):
+    if not chat or chat.get("type") != "private":
+        return
+
+    with db() as con:
+        con.execute("""
+            INSERT INTO users(chat_id, first_name, username)
+            VALUES (?, ?, ?)
+            ON CONFLICT(chat_id) DO UPDATE SET
+                first_name = excluded.first_name,
+                username = excluded.username
+        """, (
+            chat["id"],
+            user.get("first_name", ""),
+            user.get("username", "")
+        ))
+
+
 # =============== TELEGRAM ===============
 
 def tg(method, data):
@@ -263,6 +321,34 @@ def notify_admin(order, user):
     send_order_message(message_text)
 
 
+# =============== ANNOUNCEMENTS ===============
+
+def broadcast_message(text):
+    with db() as con:
+        users = con.execute(
+            "SELECT chat_id FROM users"
+        ).fetchall()
+
+    sent = 0
+    failed = 0
+
+    for row in users:
+        try:
+            send(row["chat_id"], text)
+            sent += 1
+        except Exception:
+            failed += 1
+            logging.exception(
+                "Ошибка рассылки пользователю %s",
+                row["chat_id"]
+            )
+
+        # Небольшая пауза между сообщениями
+        time.sleep(0.05)
+
+    return sent, failed
+
+
 # =============== MENUS ===============
 
 def main_menu(chat):
@@ -292,10 +378,27 @@ def main_menu(chat):
 
 
 def admin_menu(chat):
+    if orders_enabled():
+        order_button = {
+            "text": "⏸ Приостановить заказы",
+            "callback_data": "a:toggle_orders"
+        }
+        status = "🟢 Заказы включены"
+    else:
+        order_button = {
+            "text": "▶️ Возобновить заказы",
+            "callback_data": "a:toggle_orders"
+        }
+        status = "🔴 Заказы приостановлены"
+
     send(
         chat,
-        "⚙️ АДМИН-ПАНЕЛЬ\n\nВыберите действие:",
+        "⚙️ АДМИН-ПАНЕЛЬ\n\n"
+        + status
+        + "\n\nВыберите действие:",
         inline([
+            [order_button],
+            [{"text": "📢 Создать объявление", "callback_data": "a:announce"}],
             [{"text": "➕ Создать категорию", "callback_data": "a:addcat"}],
             [{"text": "🗑 Удалить категорию", "callback_data": "a:deletecat"}],
             [{"text": "➕ Добавить товар", "callback_data": "a:addproduct"}],
@@ -442,6 +545,8 @@ def message(m):
     user = m.get("from", {})
     text = (m.get("text") or "").strip()
 
+    save_user(m.get("chat", {}), user)
+
     if text in ("/start", "🏠 Главное меню"):
         states.pop(chat, None)
         main_menu(chat)
@@ -457,6 +562,38 @@ def message(m):
         return
 
     state = states.get(chat)
+
+    # Создание объявления
+    if state and state.get("step") == "announcement_text":
+        if not is_admin(user):
+            states.pop(chat, None)
+            send(chat, "⛔ Доступ запрещён.")
+            return
+
+        if not text or len(text) > 4000:
+            send(chat, "Объявление должно содержать от 1 до 4000 символов.")
+            return
+
+        state["announcement"] = text
+        state["step"] = "announcement_confirm"
+
+        send(
+            chat,
+            "📢 ПРЕДПРОСМОТР ОБЪЯВЛЕНИЯ\n\n"
+            + text
+            + "\n\nОтправить это сообщение всем пользователям?",
+            inline([
+                [{
+                    "text": "✅ Отправить всем",
+                    "callback_data": "announce:confirm"
+                }],
+                [{
+                    "text": "❌ Отмена",
+                    "callback_data": "announce:cancel"
+                }]
+            ])
+        )
+        return
 
     # Создание категории
     if state and state.get("step") == "category_name":
@@ -601,6 +738,15 @@ def message(m):
 
     # Количество игровой валюты
     if state and state.get("step") == "currency_amount":
+        if not orders_enabled():
+            states.pop(chat, None)
+            send(
+                chat,
+                "⏸ Заказы временно приостановлены.\n"
+                "Попробуйте оформить заказ позже."
+            )
+            return
+
         value = text.replace(",", ".")
 
         if not re.fullmatch(r"\d{1,6}(\.\d{1,3})?", value):
@@ -647,23 +793,13 @@ def callback(c):
     chat = c["message"]["chat"]["id"]
     user = c.get("from", {})
 
+    save_user(c["message"].get("chat", {}), user)
     answer_callback(c["id"])
 
-    if data == "home":
-        states.pop(chat, None)
-        main_menu(chat)
-        return
-
-    if data == "support":
-        send(
-            chat,
-            f"🛟 Поддержка\n\nСвяжитесь с администратором: https://t.me/{ADMIN}"
-        )
-        return
-
-    # Защита всех административных действий
+    # Проверка административных действий
     admin_prefixes = (
         "a:",
+        "announce:",
         "savecat:",
         "del:",
         "confirmdel:",
@@ -677,7 +813,85 @@ def callback(c):
             send(chat, "⛔ Доступ запрещён.")
             return
 
+    if data == "home":
+        states.pop(chat, None)
+        main_menu(chat)
+        return
+
+    if data == "support":
+        send(
+            chat,
+            f"🛟 Поддержка\n\nСвяжитесь с администратором: https://t.me/{ADMIN}"
+        )
+        return
+
     if data == "a:menu":
+        admin_menu(chat)
+        return
+
+    # Приостановка и возобновление заказов
+    if data == "a:toggle_orders":
+        if orders_enabled():
+            set_setting("orders_enabled", "0")
+            send(chat, "⏸ Заказы приостановлены.")
+        else:
+            set_setting("orders_enabled", "1")
+            send(chat, "▶️ Заказы снова включены!")
+
+        admin_menu(chat)
+        return
+
+    # Создание объявления
+    if data == "a:announce":
+        states[chat] = {"step": "announcement_text"}
+        send(
+            chat,
+            "📢 СОЗДАНИЕ ОБЪЯВЛЕНИЯ\n\n"
+            "Напишите текст объявления, которое нужно отправить всем пользователям:"
+        )
+        return
+
+    # Подтверждение рассылки
+    if data == "announce:confirm":
+        state = states.get(chat)
+
+        if not state or state.get("step") != "announcement_confirm":
+            send(chat, "Объявление не найдено. Создайте его заново.")
+            return
+
+        announcement = state.get("announcement", "")
+        states.pop(chat, None)
+
+        if not announcement:
+            send(chat, "Текст объявления пуст.")
+            admin_menu(chat)
+            return
+
+        send(chat, "📤 Начинаю рассылку. Это может занять некоторое время.")
+
+        try:
+            sent, failed = broadcast_message(
+                "📢 ОБЪЯВЛЕНИЕ\n\n" + announcement
+            )
+
+            send(
+                chat,
+                "✅ РАССЫЛКА ЗАВЕРШЕНА\n\n"
+                f"Успешно отправлено: {sent}\n"
+                f"Не удалось отправить: {failed}"
+            )
+
+        except Exception:
+            logging.exception("Ошибка рассылки")
+            send(chat, "❌ Ошибка при выполнении рассылки.")
+
+        admin_menu(chat)
+        return
+
+    # Отмена объявления
+    if data == "announce:cancel":
+        states.pop(chat, None)
+        send(chat, "❌ Создание объявления отменено.")
         admin_menu(chat)
         return
 
@@ -946,6 +1160,15 @@ def callback(c):
 
     # Оформление заказа
     if data.startswith("order:"):
+        if not orders_enabled():
+            states.pop(chat, None)
+            send(
+                chat,
+                "⏸ Заказы временно приостановлены.\n"
+                "Попробуйте оформить заказ позже."
+            )
+            return
+
         product_id = int(data.split(":")[1])
 
         with db() as con:
