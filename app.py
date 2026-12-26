@@ -22,7 +22,8 @@ ORDERS_CHAT_ID = 8901528133
 API = f"https://api.telegram.org/bot{TOKEN}"
 ORDERS_API = f"https://api.telegram.org/bot{ORDERS_TOKEN}"
 
-URL = os.environ.get("RENDER_EXTERNAL_URL", "").rstrip("/")
+DOMAIN = os.environ.get("RAILWAY_PUBLIC_DOMAIN", "")
+URL = f"https://{DOMAIN}" if DOMAIN else ""
 SECRET = os.environ.get("WEBHOOK_SECRET", "")
 
 DB_PATH = "shop.db"
@@ -1474,7 +1475,7 @@ def orders_webhook(secret_path=None):
 
 def setup_webhooks():
     if not URL:
-        logging.error("RENDER_EXTERNAL_URL не задан!")
+        logging.error("RAILWAY_PUBLIC_DOMAIN не задан: создайте домен сервиса.")
         return
 
     if SECRET:
