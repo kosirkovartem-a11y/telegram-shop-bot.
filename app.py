@@ -3,1225 +3,1334 @@ import os
 import re
 import sqlite3
 import logging
-import time
 import requests
 from flask import Flask, request, jsonify
 
 app = Flask(__name__)
 logging.basicConfig(level=logging.INFO)
 
+# ================= НАСТРОЙКИ =================
+
 TOKEN = os.environ["BOT_TOKEN"]
 ORDERS_TOKEN = os.environ["ORDERS_BOT_TOKEN"]
 
 ADMIN_ID = 8901528133
 ORDERS_CHAT_ID = 8901528133
-ADMIN = "rylesi"
 
 API = f"https://api.telegram.org/bot{TOKEN}"
 ORDERS_API = f"https://api.telegram.org/bot{ORDERS_TOKEN}"
 
 URL = os.environ.get("RENDER_EXTERNAL_URL", "").rstrip("/")
-SECRET = os.environ["WEBHOOK_SECRET"]
-DB_PATH = os.environ.get("DB_PATH", "shop.db")
+SECRET = os.environ.get("WEBHOOK_SECRET", "")
 
+DB_PATH = "shop.db"
 states = {}
 
+PERMISSIONS = {
+    "orders": "Управление заказами",
+    "products": "Управление товарами и категориями",
+    "broadcast": "Рассылка сообщений",
+    "pause": "Пауза заказов"
+}
 
-# =============== DATABASE ===============
+# ================= БАЗА ДАННЫХ =================
 
 def db():
-    con = sqlite3.connect(DB_PATH, timeout=30)
-    con.row_factory = sqlite3.Row
-    return con
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    return conn
 
 
 def init_db():
-    with db() as con:
-        con.execute("""
-            CREATE TABLE IF NOT EXISTS categories (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT NOT NULL UNIQUE
-            )
-        """)
+    conn = db()
+    cur = conn.cursor()
 
-        con.execute("""
-            CREATE TABLE IF NOT EXISTS products (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                category_id INTEGER NOT NULL,
-                name TEXT NOT NULL,
-                description TEXT DEFAULT '',
-                price REAL NOT NULL,
-                kind TEXT NOT NULL DEFAULT 'normal'
-            )
-        """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS categories (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT UNIQUE
+        )
+    """)
 
-        con.execute("""
-            CREATE TABLE IF NOT EXISTS app_settings (
-                key TEXT PRIMARY KEY,
-                value TEXT
-            )
-        """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS products (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            category_id INTEGER,
+            name TEXT,
+            price REAL
+        )
+    """)
 
-        con.execute("""
-            CREATE TABLE IF NOT EXISTS users (
-                chat_id INTEGER PRIMARY KEY,
-                first_name TEXT DEFAULT '',
-                username TEXT DEFAULT ''
-            )
-        """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS users (
+            id INTEGER PRIMARY KEY
+        )
+    """)
 
-        columns = [
-            row["name"]
-            for row in con.execute(
-                "PRAGMA table_info(products)"
-            ).fetchall()
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS settings (
+            name TEXT PRIMARY KEY,
+            value TEXT
+        )
+    """)
+
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS admins (
+            user_id INTEGER PRIMARY KEY
+        )
+    """)
+
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS permissions (
+            user_id INTEGER,
+            permission TEXT,
+            enabled INTEGER DEFAULT 0,
+            PRIMARY KEY(user_id, permission)
+        )
+    """)
+
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS orders (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER,
+            username TEXT,
+            product TEXT,
+            amount TEXT,
+            price REAL,
+            status TEXT DEFAULT 'Новая',
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+
+    cur.execute("""
+        INSERT OR IGNORE INTO settings(name, value)
+        VALUES('orders_paused', '0')
+    """)
+
+    cur.execute("""
+        INSERT OR IGNORE INTO settings(name, value)
+        VALUES('defaults_created', '0')
+    """)
+
+    # Главный администратор
+    cur.execute(
+        "INSERT OR IGNORE INTO admins(user_id) VALUES(?)",
+        (ADMIN_ID,)
+    )
+
+    # Категории и товары добавляются только один раз
+    created = cur.execute(
+        "SELECT value FROM settings WHERE name='defaults_created'"
+    ).fetchone()
+
+    if not created or created["value"] != "1":
+        categories = [
+            "Игровая валюта",
+            "Звёзды Telegram"
         ]
 
-        if "kind" not in columns:
-            con.execute("""
-                ALTER TABLE products
-                ADD COLUMN kind TEXT NOT NULL DEFAULT 'normal'
-            """)
+        for name in categories:
+            cur.execute(
+                "INSERT OR IGNORE INTO categories(name) VALUES(?)",
+                (name,)
+            )
 
-        # Старые названия категорий
-        migrations = [
-            ("Ігрова валюта", "Игровая валюта"),
-            ("Telegram Stars", "Звёзды Telegram")
-        ]
-
-        for old_name, new_name in migrations:
-            old_category = con.execute(
-                "SELECT id FROM categories WHERE name = ?",
-                (old_name,)
-            ).fetchone()
-
-            new_category = con.execute(
-                "SELECT id FROM categories WHERE name = ?",
-                (new_name,)
-            ).fetchone()
-
-            if old_category and not new_category:
-                con.execute(
-                    "UPDATE categories SET name = ? WHERE id = ?",
-                    (new_name, old_category["id"])
-                )
-
-        # Заказы включены по умолчанию
-        con.execute("""
-            INSERT OR IGNORE INTO app_settings(key, value)
-            VALUES ('orders_enabled', '1')
-        """)
-
-        initialized = con.execute(
-            "SELECT value FROM app_settings WHERE key = 'defaults_created'"
+        currency = cur.execute(
+            "SELECT id FROM categories WHERE name='Игровая валюта'"
         ).fetchone()
 
-        if not initialized:
-            defaults = ["Игровая валюта", "Звёзды Telegram"]
+        stars = cur.execute(
+            "SELECT id FROM categories WHERE name='Звёзды Telegram'"
+        ).fetchone()
 
-            for name in defaults:
-                con.execute(
-                    "INSERT OR IGNORE INTO categories(name) VALUES (?)",
-                    (name,)
-                )
+        if currency:
+            products = [
+                ("Сервер 01 — 1kk", 8),
+                ("Сервер 02 — 1kk", 7),
+                ("Сервер 03 — 1kk", 6),
+                ("Сервер 04 — 1kk", 6),
+                ("Сервер 05 — 1kk", 6),
+                ("Сервер 06 — 1kk", 7),
+                ("Сервер 07 — 1kk", 9)
+            ]
 
-            currency_cat = con.execute(
-                "SELECT id FROM categories WHERE name = ?",
-                ("Игровая валюта",)
-            ).fetchone()["id"]
-
-            stars_cat = con.execute(
-                "SELECT id FROM categories WHERE name = ?",
-                ("Звёзды Telegram",)
-            ).fetchone()["id"]
-
-            currency_prices = {
-                "Сервер 01 — 1kk": 8,
-                "Сервер 02 — 1kk": 7,
-                "Сервер 03 — 1kk": 6,
-                "Сервер 04 — 1kk": 6,
-                "Сервер 05 — 1kk": 6,
-                "Сервер 06 — 1kk": 7,
-                "Сервер 07 — 1kk": 9
-            }
-
-            for name, price in currency_prices.items():
-                exists = con.execute(
-                    "SELECT id FROM products WHERE name = ? AND kind = 'currency'",
-                    (name,)
+            for name, price in products:
+                exists = cur.execute(
+                    "SELECT id FROM products WHERE name=? AND category_id=?",
+                    (name, currency["id"])
                 ).fetchone()
 
                 if not exists:
-                    con.execute("""
-                        INSERT INTO products
-                        (category_id, name, description, price, kind)
-                        VALUES (?, ?, ?, ?, 'currency')
-                    """, (
-                        currency_cat,
-                        name,
-                        "Цена указана за 1 миллион.",
-                        price
-                    ))
+                    cur.execute(
+                        "INSERT INTO products(category_id,name,price) VALUES(?,?,?)",
+                        (currency["id"], name, price)
+                    )
 
-            star_prices = {
-                "100 Telegram Stars": 70,
-                "200 Telegram Stars": 130,
-                "300 Telegram Stars": 190,
-                "500 Telegram Stars": 370
-            }
+        if stars:
+            products = [
+                ("100 Telegram Stars", 70),
+                ("200 Telegram Stars", 130),
+                ("300 Telegram Stars", 190),
+                ("500 Telegram Stars", 370)
+            ]
 
-            for name, price in star_prices.items():
-                exists = con.execute(
-                    "SELECT id FROM products WHERE name = ? AND kind = 'stars'",
-                    (name,)
+            for name, price in products:
+                exists = cur.execute(
+                    "SELECT id FROM products WHERE name=? AND category_id=?",
+                    (name, stars["id"])
                 ).fetchone()
 
                 if not exists:
-                    con.execute("""
-                        INSERT INTO products
-                        (category_id, name, description, price, kind)
-                        VALUES (?, ?, ?, ?, 'stars')
-                    """, (
-                        stars_cat,
-                        name,
-                        "Пакет Telegram Stars.",
-                        price
-                    ))
+                    cur.execute(
+                        "INSERT INTO products(category_id,name,price) VALUES(?,?,?)",
+                        (stars["id"], name, price)
+                    )
 
-            con.execute("""
-                INSERT INTO app_settings(key, value)
-                VALUES ('defaults_created', '1')
-            """)
+        cur.execute(
+            "UPDATE settings SET value='1' WHERE name='defaults_created'"
+        )
+
+    conn.commit()
+    conn.close()
 
 
 init_db()
 
+# ================= TELEGRAM =================
 
-# =============== SETTINGS ===============
+def tg(method, data=None, bot=API):
+    try:
+        response = requests.post(
+            f"{bot}/{method}",
+            json=data or {},
+            timeout=20
+        )
+        result = response.json()
 
-def get_setting(key, default=""):
-    with db() as con:
-        row = con.execute(
-            "SELECT value FROM app_settings WHERE key = ?",
-            (key,)
-        ).fetchone()
+        if not result.get("ok"):
+            logging.error("Telegram error: %s", result)
 
-    return row["value"] if row else default
+        return result
 
-
-def set_setting(key, value):
-    with db() as con:
-        con.execute("""
-            INSERT INTO app_settings(key, value)
-            VALUES (?, ?)
-            ON CONFLICT(key) DO UPDATE SET value = excluded.value
-        """, (key, str(value)))
-
-
-def orders_enabled():
-    return get_setting("orders_enabled", "1") == "1"
+    except Exception:
+        logging.exception("Telegram request failed")
+        return {"ok": False}
 
 
-def save_user(chat, user):
-    if not chat or chat.get("type") != "private":
-        return
-
-    with db() as con:
-        con.execute("""
-            INSERT INTO users(chat_id, first_name, username)
-            VALUES (?, ?, ?)
-            ON CONFLICT(chat_id) DO UPDATE SET
-                first_name = excluded.first_name,
-                username = excluded.username
-        """, (
-            chat["id"],
-            user.get("first_name", ""),
-            user.get("username", "")
-        ))
-
-
-# =============== TELEGRAM ===============
-
-def tg(method, data):
-    response = requests.post(
-        API + "/" + method,
-        json=data,
-        timeout=20
-    )
-
-    response.raise_for_status()
-    result = response.json()
-
-    if not result.get("ok"):
-        raise RuntimeError(result.get("description"))
-
-    return result.get("result")
-
-
-def send(chat, text, markup=None):
+def send(chat_id, text, keyboard=None, bot=API):
     data = {
-        "chat_id": chat,
-        "text": text
+        "chat_id": chat_id,
+        "text": text,
+        "parse_mode": "HTML"
     }
 
-    if markup:
-        data["reply_markup"] = markup
+    if keyboard:
+        data["reply_markup"] = {"inline_keyboard": keyboard}
 
-    return tg("sendMessage", data)
-
-
-def send_order_message(text):
-    response = requests.post(
-        ORDERS_API + "/sendMessage",
-        json={
-            "chat_id": ORDERS_CHAT_ID,
-            "text": text
-        },
-        timeout=20
-    )
-
-    response.raise_for_status()
-    result = response.json()
-
-    if not result.get("ok"):
-        raise RuntimeError(result.get("description"))
-
-    return result.get("result")
+    return tg("sendMessage", data, bot)
 
 
-def inline(rows):
-    return {"inline_keyboard": rows}
+def edit_message(chat_id, message_id, text, keyboard=None):
+    data = {
+        "chat_id": chat_id,
+        "message_id": message_id,
+        "text": text,
+        "parse_mode": "HTML"
+    }
+
+    if keyboard:
+        data["reply_markup"] = {"inline_keyboard": keyboard}
+
+    return tg("editMessageText", data)
 
 
-def is_admin(user):
-    return user.get("id") == ADMIN_ID
-
-
-def answer_callback(callback_id):
+def answer_callback(callback_id, text=""):
     tg("answerCallbackQuery", {
-        "callback_query_id": callback_id
+        "callback_query_id": callback_id,
+        "text": text
     })
 
 
-def notify_admin(order, user):
-    username = (
-        "@" + user["username"]
-        if user.get("username")
-        else "не указан"
-    )
-
-    message_text = (
-        "🛒 НОВЫЙ ЗАКАЗ\n\n"
-        + order
-        + f"\n\nПокупатель: {user.get('first_name', '')}"
-        + f"\nUsername: {username}"
-        + f"\nID: {user.get('id')}"
-    )
-
-    send_order_message(message_text)
+def button(text, data):
+    return {"text": text, "callback_data": data}
 
 
-# =============== ANNOUNCEMENTS ===============
+# ================= АДМИНИСТРАТОРЫ =================
 
-def broadcast_message(text):
-    with db() as con:
-        users = con.execute(
-            "SELECT chat_id FROM users"
-        ).fetchall()
+def is_admin(user_id):
+    if user_id == ADMIN_ID:
+        return True
 
-    sent = 0
-    failed = 0
+    conn = db()
+    result = conn.execute(
+        "SELECT user_id FROM admins WHERE user_id=?",
+        (user_id,)
+    ).fetchone()
+    conn.close()
 
-    for row in users:
-        try:
-            send(row["chat_id"], text)
-            sent += 1
-        except Exception:
-            failed += 1
-            logging.exception(
-                "Ошибка рассылки пользователю %s",
-                row["chat_id"]
-            )
-
-        # Небольшая пауза между сообщениями
-        time.sleep(0.05)
-
-    return sent, failed
+    return bool(result)
 
 
-# =============== MENUS ===============
+def has_permission(user_id, permission):
+    if user_id == ADMIN_ID:
+        return True
 
-def main_menu(chat):
-    with db() as con:
-        categories = con.execute(
-            "SELECT * FROM categories ORDER BY id"
-        ).fetchall()
+    if not is_admin(user_id):
+        return False
 
-    rows = []
+    conn = db()
+    result = conn.execute(
+        """SELECT enabled FROM permissions
+           WHERE user_id=? AND permission=?""",
+        (user_id, permission)
+    ).fetchone()
+    conn.close()
 
-    for category in categories:
-        rows.append([{
-            "text": "🛍 " + category["name"],
-            "callback_data": f"cat:{category['id']}"
-        }])
-
-    rows.append([{
-        "text": "🛟 Поддержка",
-        "callback_data": "support"
-    }])
-
-    send(
-        chat,
-        "Добро пожаловать в магазин!\n\nВыберите категорию:",
-        inline(rows)
-    )
+    return bool(result and result["enabled"])
 
 
-def admin_menu(chat):
-    if orders_enabled():
-        order_button = {
-            "text": "⏸ Приостановить заказы",
-            "callback_data": "a:toggle_orders"
-        }
-        status = "🟢 Заказы включены"
-    else:
-        order_button = {
-            "text": "▶️ Возобновить заказы",
-            "callback_data": "a:toggle_orders"
-        }
-        status = "🔴 Заказы приостановлены"
+def main_admin_only(user_id):
+    return user_id == ADMIN_ID
 
-    send(
-        chat,
-        "⚙️ АДМИН-ПАНЕЛЬ\n\n"
-        + status
-        + "\n\nВыберите действие:",
-        inline([
-            [order_button],
-            [{"text": "📢 Создать объявление", "callback_data": "a:announce"}],
-            [{"text": "➕ Создать категорию", "callback_data": "a:addcat"}],
-            [{"text": "🗑 Удалить категорию", "callback_data": "a:deletecat"}],
-            [{"text": "➕ Добавить товар", "callback_data": "a:addproduct"}],
-            [{"text": "📦 Все товары", "callback_data": "a:list"}],
-            [{"text": "✏️ Изменить цену товара", "callback_data": "a:edit"}],
-            [{"text": "🗑 Удалить товар", "callback_data": "a:delete"}],
-            [{"text": "🏠 Главное меню", "callback_data": "home"}]
+
+def admin_menu(user_id):
+    keyboard = []
+
+    if has_permission(user_id, "orders"):
+        keyboard.append([button("📦 Заказы", "admin:orders")])
+
+    if has_permission(user_id, "products"):
+        keyboard.append([
+            button("📁 Категории", "admin:categories"),
+            button("🛍 Товары", "admin:products")
         ])
-    )
+
+    if has_permission(user_id, "broadcast"):
+        keyboard.append([button("📢 Рассылка", "admin:broadcast")])
+
+    if has_permission(user_id, "pause"):
+        conn = db()
+        paused = conn.execute(
+            "SELECT value FROM settings WHERE name='orders_paused'"
+        ).fetchone()
+        conn.close()
+
+        if paused and paused["value"] == "1":
+            keyboard.append([button("▶️ Включить заказы", "admin:resume")])
+        else:
+            keyboard.append([button("⏸ Остановить заказы", "admin:pause")])
+
+    if main_admin_only(user_id):
+        keyboard.append([button("👮 Администраторы", "admin:admins")])
+
+    keyboard.append([button("🏠 Главное меню", "menu")])
+
+    send(user_id, "⚙️ <b>Панель администратора</b>", keyboard)
 
 
-def product_list(chat, category_id):
-    with db() as con:
-        category = con.execute(
-            "SELECT * FROM categories WHERE id = ?",
-            (category_id,)
+def show_admins(chat_id):
+    conn = db()
+    admins = conn.execute(
+        "SELECT user_id FROM admins ORDER BY user_id"
+    ).fetchall()
+    conn.close()
+
+    keyboard = [[button("➕ Добавить администратора", "admin:addadmin")]]
+
+    for admin in admins:
+        uid = admin["user_id"]
+
+        if uid == ADMIN_ID:
+            continue
+
+        keyboard.append([
+            button(f"👤 {uid}", f"admin:permissions:{uid}"),
+            button("❌ Удалить", f"admin:remove:{uid}")
+        ])
+
+    keyboard.append([button("⬅️ Назад", "admin:back")])
+
+    send(chat_id, "👮 <b>Управление администраторами</b>", keyboard)
+
+
+def show_permissions(chat_id, user_id):
+    conn = db()
+    keyboard = []
+
+    for key, title in PERMISSIONS.items():
+        row = conn.execute(
+            """SELECT enabled FROM permissions
+               WHERE user_id=? AND permission=?""",
+            (user_id, key)
         ).fetchone()
 
-        products = con.execute(
-            "SELECT * FROM products WHERE category_id = ? ORDER BY id",
-            (category_id,)
-        ).fetchall()
+        enabled = bool(row and row["enabled"])
+        mark = "✅" if enabled else "❌"
 
-    if not category:
-        send(chat, "Категория не найдена.")
-        return
+        keyboard.append([
+            button(
+                f"{mark} {title}",
+                f"admin:perm:{user_id}:{key}"
+            )
+        ])
 
-    if not products:
-        send(chat, "В этой категории пока нет товаров.")
-        return
+    conn.close()
 
-    rows = []
-
-    for p in products:
-        rows.append([{
-            "text": f"{p['name']} — {p['price']:g} грн",
-            "callback_data": f"p:{p['id']}"
-        }])
-
-    rows.append([{
-        "text": "⬅️ Назад к категориям",
-        "callback_data": "home"
-    }])
+    keyboard.append([
+        button("⬅️ Назад", "admin:admins")
+    ])
 
     send(
-        chat,
-        f"Категория: {category['name']}",
-        inline(rows)
+        chat_id,
+        f"🔐 <b>Права администратора</b>\nID: <code>{user_id}</code>",
+        keyboard
     )
 
 
-def admin_products(chat, action):
-    with db() as con:
-        products = con.execute("""
-            SELECT p.*, c.name AS category
-            FROM products p
-            LEFT JOIN categories c ON c.id = p.category_id
-            ORDER BY c.id, p.id
-        """).fetchall()
+# ================= МАГАЗИН =================
 
-    if not products:
-        send(chat, "Товаров пока нет.")
-        return
+def main_menu(chat_id):
+    keyboard = [
+        [button("🛍 Каталог товаров", "catalog")],
+        [button("ℹ️ Информация", "info")]
+    ]
 
-    rows = []
-
-    for p in products:
-        name = f"{p['name']} — {p['price']:g} грн"
-
-        rows.append([{
-            "text": name[:60],
-            "callback_data": f"{action}:{p['id']}"
-        }])
-
-    rows.append([{
-        "text": "⬅️ Назад",
-        "callback_data": "a:menu"
-    }])
-
-    send(chat, "Выберите товар:", inline(rows))
+    send(chat_id, "👋 <b>Добро пожаловать в магазин!</b>", keyboard)
 
 
-def admin_categories(chat):
-    with db() as con:
-        categories = con.execute(
-            "SELECT * FROM categories ORDER BY id"
-        ).fetchall()
+def show_categories(chat_id):
+    conn = db()
+    categories = conn.execute(
+        "SELECT * FROM categories ORDER BY id"
+    ).fetchall()
+    conn.close()
 
-    if not categories:
-        send(chat, "Категорий пока нет.")
-        return
-
-    rows = []
+    keyboard = []
 
     for category in categories:
-        rows.append([{
-            "text": "🗑 " + category["name"],
-            "callback_data": f"catdel:{category['id']}"
-        }])
+        keyboard.append([
+            button(category["name"], f"category:{category['id']}")
+        ])
 
-    rows.append([{
-        "text": "⬅️ Назад",
-        "callback_data": "a:menu"
-    }])
+    keyboard.append([button("⬅️ Назад", "menu")])
+
+    send(chat_id, "📁 <b>Выберите категорию:</b>", keyboard)
+
+
+def show_products(chat_id, category_id):
+    conn = db()
+
+    products = conn.execute(
+        "SELECT * FROM products WHERE category_id=? ORDER BY id",
+        (category_id,)
+    ).fetchall()
+
+    conn.close()
+
+    keyboard = []
+
+    for product in products:
+        keyboard.append([
+            button(
+                f"{product['name']} — {product['price']} грн",
+                f"product:{product['id']}"
+            )
+        ])
+
+    keyboard.append([button("⬅️ Назад", "catalog")])
+
+    send(chat_id, "🛍 <b>Товары:</b>", keyboard)
+
+
+def show_product(chat_id, product_id):
+    conn = db()
+
+    product = conn.execute(
+        "SELECT * FROM products WHERE id=?",
+        (product_id,)
+    ).fetchone()
+
+    conn.close()
+
+    if not product:
+        send(chat_id, "Товар не найден.")
+        return
+
+    keyboard = [
+        [button("🛒 Купить", f"buy:{product_id}")],
+        [button("⬅️ Назад", f"category:{product['category_id']}")]
+    ]
 
     send(
-        chat,
-        "Выберите категорию, которую хотите удалить:",
-        inline(rows)
+        chat_id,
+        f"🛍 <b>{product['name']}</b>\n"
+        f"💰 Цена: {product['price']} грн",
+        keyboard
     )
 
 
-# =============== WEBHOOK ===============
+def orders_paused():
+    conn = db()
+    result = conn.execute(
+        "SELECT value FROM settings WHERE name='orders_paused'"
+    ).fetchone()
+    conn.close()
 
-@app.route("/")
+    return bool(result and result["value"] == "1")
+
+
+# ================= ЗАКАЗЫ =================
+
+def create_order(user_id, username, product, amount, price):
+    conn = db()
+
+    cur = conn.execute(
+        """INSERT INTO orders(user_id,username,product,amount,price,status)
+           VALUES(?,?,?,?,?,'Новая')""",
+        (user_id, username, product, amount, price)
+    )
+
+    order_id = cur.lastrowid
+    conn.commit()
+    conn.close()
+
+    return order_id
+
+
+def send_order_notification(order_id):
+    conn = db()
+    order = conn.execute(
+        "SELECT * FROM orders WHERE id=?",
+        (order_id,)
+    ).fetchone()
+    conn.close()
+
+    if not order:
+        return
+
+    username = order["username"] or "не указан"
+
+    message = (
+        f"🆕 <b>НОВЫЙ ЗАКАЗ №{order_id}</b>\n\n"
+        f"👤 Пользователь: @{username}\n"
+        f"🆔 ID: <code>{order['user_id']}</code>\n"
+        f"🛍 Товар: {order['product']}\n"
+        f"📦 Количество: {order['amount']}\n"
+        f"💰 Сумма: {order['price']} грн\n"
+        f"📌 Статус: {order['status']}"
+    )
+
+    keyboard = [[
+        button("📦 Открыть заказ", f"order:{order_id}")
+    ]]
+
+    result = send(
+        ORDERS_CHAT_ID,
+        message,
+        keyboard,
+        bot=ORDERS_API
+    )
+
+    if not result.get("ok"):
+        logging.error("Could not send order #%s to orders bot", order_id)
+
+
+def order_created(chat_id, user_id, username, product, amount, price):
+    order_id = create_order(
+        user_id,
+        username,
+        product,
+        amount,
+        price
+    )
+
+    send_order_notification(order_id)
+
+    send(
+        chat_id,
+        f"✅ <b>Заказ №{order_id} создан!</b>\n\n"
+        f"🛍 Товар: {product}\n"
+        f"📦 Количество: {amount}\n"
+        f"💰 Сумма: {price} грн\n"
+        f"📌 Статус: Новая\n\n"
+        f"Ожидайте дальнейшей информации."
+    )
+
+
+def show_orders(chat_id):
+    conn = db()
+    orders = conn.execute(
+        "SELECT * FROM orders ORDER BY id DESC LIMIT 30"
+    ).fetchall()
+    conn.close()
+
+    keyboard = []
+
+    for order in orders:
+        keyboard.append([
+            button(
+                f"№{order['id']} | {order['status']}",
+                f"order:{order['id']}"
+            )
+        ])
+
+    keyboard.append([button("⬅️ Назад", "admin:back")])
+
+    send(chat_id, "📦 <b>Последние заказы:</b>", keyboard)
+
+
+def show_order(chat_id, order_id):
+    conn = db()
+    order = conn.execute(
+        "SELECT * FROM orders WHERE id=?",
+        (order_id,)
+    ).fetchone()
+    conn.close()
+
+    if not order:
+        send(chat_id, "Заказ не найден.")
+        return
+
+    text = (
+        f"📦 <b>Заказ №{order['id']}</b>\n\n"
+        f"👤 Пользователь: @{order['username'] or 'не указан'}\n"
+        f"🆔 ID: <code>{order['user_id']}</code>\n"
+        f"🛍 Товар: {order['product']}\n"
+        f"📦 Количество: {order['amount']}\n"
+        f"💰 Сумма: {order['price']} грн\n"
+        f"📌 Статус: {order['status']}"
+    )
+
+    keyboard = [
+        [button("🆕 Новая", f"status:{order_id}:Новая")],
+        [button("🔄 В обработке", f"status:{order_id}:В обработке")],
+        [button("✅ Выполнена", f"status:{order_id}:Выполнена")],
+        [button("❌ Отменена", f"status:{order_id}:Отменена")],
+        [button("⬅️ Назад", "admin:orders")]
+    ]
+
+    send(chat_id, text, keyboard)
+
+
+def update_order_status(order_id, status):
+    allowed = ["Новая", "В обработке", "Выполнена", "Отменена"]
+
+    if status not in allowed:
+        return False
+
+    conn = db()
+
+    order = conn.execute(
+        "SELECT * FROM orders WHERE id=?",
+        (order_id,)
+    ).fetchone()
+
+    if not order:
+        conn.close()
+        return False
+
+    conn.execute(
+        "UPDATE orders SET status=? WHERE id=?",
+        (status, order_id)
+    )
+
+    conn.commit()
+    conn.close()
+
+    send(
+        order["user_id"],
+        f"📦 <b>Обновление заказа №{order_id}</b>\n\n"
+        f"Новый статус: <b>{status}</b>"
+    )
+
+    return True
+
+
+# ================= РАССЫЛКА =================
+
+def broadcast(chat_id, text):
+    conn = db()
+    users = conn.execute("SELECT id FROM users").fetchall()
+    conn.close()
+
+    success = 0
+
+    for user in users:
+        result = send(user["id"], text)
+
+        if result.get("ok"):
+            success += 1
+
+    send(chat_id, f"✅ Рассылка завершена.\nОтправлено: {success}")
+
+
+# ================= СООБЩЕНИЯ =================
+
+def save_user(user_id):
+    conn = db()
+    conn.execute(
+        "INSERT OR IGNORE INTO users(id) VALUES(?)",
+        (user_id,)
+    )
+    conn.commit()
+    conn.close()
+
+
+def handle_message(message):
+    chat_id = message["chat"]["id"]
+    user = message.get("from", {})
+    user_id = user.get("id")
+    username = user.get("username", "")
+    text = message.get("text", "").strip()
+
+    if not user_id:
+        return
+
+    save_user(user_id)
+
+    if text == "/start":
+        states.pop(user_id, None)
+        main_menu(chat_id)
+        return
+
+    if text == "/admin":
+        if is_admin(user_id):
+            admin_menu(user_id)
+        else:
+            send(chat_id, "⛔ У вас нет доступа.")
+        return
+
+    state = states.get(user_id)
+
+    if not state:
+        return
+
+    action = state.get("action")
+
+    if action == "add_admin":
+        if user_id != ADMIN_ID:
+            states.pop(user_id, None)
+            return
+
+        if not text.isdigit():
+            send(chat_id, "Введите числовой Telegram ID.")
+            return
+
+        new_id = int(text)
+
+        if new_id == ADMIN_ID:
+            send(chat_id, "Это главный администратор.")
+            states.pop(user_id, None)
+            return
+
+        conn = db()
+        conn.execute(
+            "INSERT OR IGNORE INTO admins(user_id) VALUES(?)",
+            (new_id,)
+        )
+
+        for permission in PERMISSIONS:
+            conn.execute(
+                """INSERT OR IGNORE INTO permissions
+                   (user_id,permission,enabled) VALUES(?,?,0)""",
+                (new_id, permission)
+            )
+
+        conn.commit()
+        conn.close()
+
+        states.pop(user_id, None)
+
+        send(chat_id, f"✅ Администратор {new_id} добавлен.")
+        show_admins(chat_id)
+        return
+
+    if action == "broadcast":
+        if not has_permission(user_id, "broadcast"):
+            states.pop(user_id, None)
+            return
+
+        states.pop(user_id, None)
+        broadcast(chat_id, text)
+        return
+
+    if action == "add_category":
+        if not has_permission(user_id, "products"):
+            states.pop(user_id, None)
+            return
+
+        conn = db()
+        try:
+            conn.execute(
+                "INSERT INTO categories(name) VALUES(?)",
+                (text,)
+            )
+            conn.commit()
+            send(chat_id, "✅ Категория добавлена.")
+        except sqlite3.IntegrityError:
+            send(chat_id, "Такая категория уже существует.")
+        finally:
+            conn.close()
+
+        states.pop(user_id, None)
+        admin_menu(user_id)
+        return
+
+    if action == "add_product_name":
+        if not has_permission(user_id, "products"):
+            states.pop(user_id, None)
+            return
+
+        states[user_id] = {
+            "action": "add_product_price",
+            "category_id": state["category_id"],
+            "name": text
+        }
+
+        send(chat_id, "Введите цену товара в гривнах:")
+        return
+
+    if action == "add_product_price":
+        if not has_permission(user_id, "products"):
+            states.pop(user_id, None)
+            return
+
+        try:
+            price = float(text.replace(",", "."))
+            if price <= 0:
+                raise ValueError()
+        except ValueError:
+            send(chat_id, "Введите корректную цену.")
+            return
+
+        conn = db()
+        conn.execute(
+            """INSERT INTO products(category_id,name,price)
+               VALUES(?,?,?)""",
+            (state["category_id"], state["name"], price)
+        )
+        conn.commit()
+        conn.close()
+
+        states.pop(user_id, None)
+        send(chat_id, "✅ Товар добавлен.")
+        admin_menu(user_id)
+        return
+
+    if action == "edit_price":
+        if not has_permission(user_id, "products"):
+            states.pop(user_id, None)
+            return
+
+        try:
+            price = float(text.replace(",", "."))
+            if price <= 0:
+                raise ValueError()
+        except ValueError:
+            send(chat_id, "Введите корректную цену.")
+            return
+
+        conn = db()
+        conn.execute(
+            "UPDATE products SET price=? WHERE id=?",
+            (price, state["product_id"])
+        )
+        conn.commit()
+        conn.close()
+
+        states.pop(user_id, None)
+        send(chat_id, "✅ Цена изменена.")
+        admin_menu(user_id)
+        return
+
+    if action == "currency_amount":
+        if orders_paused():
+            states.pop(user_id, None)
+            send(chat_id, "⏸ Заказы временно остановлены.")
+            return
+
+        try:
+            amount = int(text)
+            if amount <= 0:
+                raise ValueError()
+        except ValueError:
+            send(chat_id, "Введите количество числом.")
+            return
+
+        conn = db()
+        product = conn.execute(
+            "SELECT * FROM products WHERE id=?",
+            (state["product_id"],)
+        ).fetchone()
+        conn.close()
+
+        if not product:
+            states.pop(user_id, None)
+            send(chat_id, "Товар не найден.")
+            return
+
+        total = round(product["price"] * amount, 2)
+
+        states.pop(user_id, None)
+
+        order_created(
+            chat_id,
+            user_id,
+            username,
+            product["name"],
+            amount,
+            total
+        )
+        return
+
+
+# ================= КНОПКИ =================
+
+def handle_callback(callback):
+    data = callback.get("data", "")
+    query_id = callback["id"]
+    user = callback["from"]
+    user_id = user["id"]
+    chat_id = callback["message"]["chat"]["id"]
+
+    answer_callback(query_id)
+
+    if data == "menu":
+        main_menu(chat_id)
+        return
+
+    if data == "catalog":
+        show_categories(chat_id)
+        return
+
+    if data == "info":
+        send(chat_id, "ℹ️ По вопросам заказа ожидайте ответа администратора.")
+        return
+
+    if data.startswith("category:"):
+        category_id = int(data.split(":")[1])
+        show_products(chat_id, category_id)
+        return
+
+    if data.startswith("product:"):
+        product_id = int(data.split(":")[1])
+        show_product(chat_id, product_id)
+        return
+
+    if data.startswith("buy:"):
+        if orders_paused():
+            send(chat_id, "⏸ Заказы временно остановлены.")
+            return
+
+        product_id = int(data.split(":")[1])
+
+        conn = db()
+        product = conn.execute(
+            "SELECT * FROM products WHERE id=?",
+            (product_id,)
+        ).fetchone()
+
+        category = None
+
+        if product:
+            category = conn.execute(
+                "SELECT name FROM categories WHERE id=?",
+                (product["category_id"],)
+            ).fetchone()
+
+        conn.close()
+
+        if not product:
+            send(chat_id, "Товар не найден.")
+            return
+
+        if category and category["name"] == "Игровая валюта":
+            states[user_id] = {
+                "action": "currency_amount",
+                "product_id": product_id
+            }
+
+            send(
+                chat_id,
+                f"Введите количество для товара:\n"
+                f"<b>{product['name']}</b>\n\n"
+                f"Цена за единицу: {product['price']} грн"
+            )
+            return
+
+        order_created(
+            chat_id,
+            user_id,
+            user.get("username", ""),
+            product["name"],
+            "1",
+            product["price"]
+        )
+        return
+
+    # Все административные действия проверяются
+    if data.startswith("admin:"):
+        if not is_admin(user_id):
+            send(chat_id, "⛔ Нет доступа.")
+            return
+
+    if data == "admin:back":
+        admin_menu(user_id)
+        return
+
+    if data == "admin:admins":
+        if not main_admin_only(user_id):
+            return
+        show_admins(chat_id)
+        return
+
+    if data == "admin:addadmin":
+        if not main_admin_only(user_id):
+            return
+
+        states[user_id] = {"action": "add_admin"}
+        send(chat_id, "Введите Telegram ID нового администратора:")
+        return
+
+    if data.startswith("admin:remove:"):
+        if not main_admin_only(user_id):
+            return
+
+        target = int(data.split(":")[2])
+
+        if target == ADMIN_ID:
+            return
+
+        conn = db()
+        conn.execute("DELETE FROM admins WHERE user_id=?", (target,))
+        conn.execute("DELETE FROM permissions WHERE user_id=?", (target,))
+        conn.commit()
+        conn.close()
+
+        send(chat_id, f"✅ Администратор {target} удалён.")
+        show_admins(chat_id)
+        return
+
+    if data.startswith("admin:permissions:"):
+        if not main_admin_only(user_id):
+            return
+
+        target = int(data.split(":")[2])
+        show_permissions(chat_id, target)
+        return
+
+    if data.startswith("admin:perm:"):
+        if not main_admin_only(user_id):
+            return
+
+        parts = data.split(":")
+        target = int(parts[2])
+        permission = parts[3]
+
+        if permission not in PERMISSIONS:
+            return
+
+        conn = db()
+        row = conn.execute(
+            """SELECT enabled FROM permissions
+               WHERE user_id=? AND permission=?""",
+            (target, permission)
+        ).fetchone()
+
+        new_value = 0 if row and row["enabled"] else 1
+
+        conn.execute(
+            """INSERT INTO permissions(user_id,permission,enabled)
+               VALUES(?,?,?)
+               ON CONFLICT(user_id,permission)
+               DO UPDATE SET enabled=excluded.enabled""",
+            (target, permission, new_value)
+        )
+
+        conn.commit()
+        conn.close()
+
+        show_permissions(chat_id, target)
+        return
+
+    if data == "admin:orders":
+        if not has_permission(user_id, "orders"):
+            return
+        show_orders(chat_id)
+        return
+
+    if data.startswith("order:"):
+        if not has_permission(user_id, "orders"):
+            return
+
+        order_id = int(data.split(":")[1])
+        show_order(chat_id, order_id)
+        return
+
+    if data.startswith("status:"):
+        if not has_permission(user_id, "orders"):
+            return
+
+        parts = data.split(":", 2)
+        order_id = int(parts[1])
+        status = parts[2]
+
+        if update_order_status(order_id, status):
+            send(chat_id, f"✅ Статус заказа №{order_id} изменён.")
+            show_order(chat_id, order_id)
+        return
+
+    if data == "admin:categories":
+        if not has_permission(user_id, "products"):
+            return
+
+        conn = db()
+        categories = conn.execute(
+            "SELECT * FROM categories ORDER BY id"
+        ).fetchall()
+        conn.close()
+
+        keyboard = [
+            [button("➕ Добавить категорию", "admin:addcategory")]
+        ]
+
+        for category in categories:
+            keyboard.append([
+                button(category["name"], f"admin:catproducts:{category['id']}"),
+                button("❌", f"admin:deletecategory:{category['id']}")
+            ])
+
+        keyboard.append([button("⬅️ Назад", "admin:back")])
+        send(chat_id, "📁 <b>Категории</b>", keyboard)
+        return
+
+    if data == "admin:addcategory":
+        if not has_permission(user_id, "products"):
+            return
+
+        states[user_id] = {"action": "add_category"}
+        send(chat_id, "Введите название новой категории:")
+        return
+
+    if data.startswith("admin:deletecategory:"):
+        if not has_permission(user_id, "products"):
+            return
+
+        category_id = int(data.split(":")[2])
+
+        conn = db()
+        conn.execute("DELETE FROM products WHERE category_id=?", (category_id,))
+        conn.execute("DELETE FROM categories WHERE id=?", (category_id,))
+        conn.commit()
+        conn.close()
+
+        send(chat_id, "✅ Категория и её товары удалены.")
+        admin_menu(user_id)
+        return
+
+    if data == "admin:products":
+        if not has_permission(user_id, "products"):
+            return
+
+        conn = db()
+        categories = conn.execute(
+            "SELECT * FROM categories ORDER BY id"
+        ).fetchall()
+        conn.close()
+
+        keyboard = []
+
+        for category in categories:
+            keyboard.append([
+                button(category["name"], f"admin:catproducts:{category['id']}")
+            ])
+
+        keyboard.append([button("⬅️ Назад", "admin:back")])
+        send(chat_id, "Выберите категорию:", keyboard)
+        return
+
+    if data.startswith("admin:catproducts:"):
+        if not has_permission(user_id, "products"):
+            return
+
+        category_id = int(data.split(":")[2])
+
+        conn = db()
+        products = conn.execute(
+            "SELECT * FROM products WHERE category_id=? ORDER BY id",
+            (category_id,)
+        ).fetchall()
+        conn.close()
+
+        keyboard = [
+            [button("➕ Добавить товар", f"admin:addproduct:{category_id}")]
+        ]
+
+        for product in products:
+            keyboard.append([
+                button(
+                    f"{product['name']} — {product['price']} грн",
+                    f"admin:editproduct:{product['id']}"
+                ),
+                button("❌", f"admin:deleteproduct:{product['id']}")
+            ])
+
+        keyboard.append([button("⬅️ Назад", "admin:products")])
+        send(chat_id, "🛍 <b>Товары категории</b>", keyboard)
+        return
+
+    if data.startswith("admin:addproduct:"):
+        if not has_permission(user_id, "products"):
+            return
+
+        category_id = int(data.split(":")[2])
+
+        states[user_id] = {
+            "action": "add_product_name",
+            "category_id": category_id
+        }
+
+        send(chat_id, "Введите название товара:")
+        return
+
+    if data.startswith("admin:editproduct:"):
+        if not has_permission(user_id, "products"):
+            return
+
+        product_id = int(data.split(":")[2])
+
+        conn = db()
+        product = conn.execute(
+            "SELECT * FROM products WHERE id=?",
+            (product_id,)
+        ).fetchone()
+        conn.close()
+
+        if not product:
+            send(chat_id, "Товар не найден.")
+            return
+
+        keyboard = [[
+            button("✏️ Изменить цену", f"admin:editprice:{product_id}")
+        ], [
+            button("⬅️ Назад", f"admin:catproducts:{product['category_id']}")
+        ]]
+
+        send(
+            chat_id,
+            f"🛍 <b>{product['name']}</b>\n"
+            f"Цена: {product['price']} грн",
+            keyboard
+        )
+        return
+
+    if data.startswith("admin:editprice:"):
+        if not has_permission(user_id, "products"):
+            return
+
+        product_id = int(data.split(":")[2])
+
+        states[user_id] = {
+            "action": "edit_price",
+            "product_id": product_id
+        }
+
+        send(chat_id, "Введите новую цену:")
+        return
+
+    if data.startswith("admin:deleteproduct:"):
+        if not has_permission(user_id, "products"):
+            return
+
+        product_id = int(data.split(":")[2])
+
+        conn = db()
+        conn.execute("DELETE FROM products WHERE id=?", (product_id,))
+        conn.commit()
+        conn.close()
+
+        send(chat_id, "✅ Товар удалён.")
+        admin_menu(user_id)
+        return
+
+    if data == "admin:broadcast":
+        if not has_permission(user_id, "broadcast"):
+            return
+
+        states[user_id] = {"action": "broadcast"}
+        send(chat_id, "Введите текст рассылки:")
+        return
+
+    if data == "admin:pause":
+        if not has_permission(user_id, "pause"):
+            return
+
+        conn = db()
+        conn.execute(
+            "UPDATE settings SET value='1' WHERE name='orders_paused'"
+        )
+        conn.commit()
+        conn.close()
+
+        send(chat_id, "⏸ Заказы остановлены.")
+        admin_menu(user_id)
+        return
+
+    if data == "admin:resume":
+        if not has_permission(user_id, "pause"):
+            return
+
+        conn = db()
+        conn.execute(
+            "UPDATE settings SET value='0' WHERE name='orders_paused'"
+        )
+        conn.commit()
+        conn.close()
+
+        send(chat_id, "▶️ Заказы снова включены.")
+        admin_menu(user_id)
+        return
+
+
+# ================= WEBHOOK =================
+
+@app.route("/", methods=["GET"])
 def index():
     return "Bot is running!"
 
 
-@app.route("/webhook/<secret>", methods=["POST"])
-def webhook(secret):
-    if secret != SECRET:
-        return jsonify({"ok": False}), 403
+@app.route("/webhook", methods=["POST"])
+def webhook():
+    if SECRET:
+        received = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
+
+        if received != SECRET:
+            return jsonify({"ok": False}), 403
 
     update = request.get_json(silent=True) or {}
 
     try:
         if "message" in update:
-            message(update["message"])
+            handle_message(update["message"])
 
         elif "callback_query" in update:
-            callback(update["callback_query"])
+            handle_callback(update["callback_query"])
 
     except Exception:
-        logging.exception("Update error")
+        logging.exception("Webhook error")
 
     return jsonify({"ok": True})
 
 
-# =============== MESSAGES ===============
-
-def message(m):
-    chat = m["chat"]["id"]
-    user = m.get("from", {})
-    text = (m.get("text") or "").strip()
-
-    save_user(m.get("chat", {}), user)
-
-    if text in ("/start", "🏠 Главное меню"):
-        states.pop(chat, None)
-        main_menu(chat)
-        return
-
-    if text == "/admin":
-        if not is_admin(user):
-            send(chat, "⛔ Доступ запрещён.")
-            return
-
-        states.pop(chat, None)
-        admin_menu(chat)
-        return
-
-    state = states.get(chat)
-
-    # Создание объявления
-    if state and state.get("step") == "announcement_text":
-        if not is_admin(user):
-            states.pop(chat, None)
-            send(chat, "⛔ Доступ запрещён.")
-            return
-
-        if not text or len(text) > 4000:
-            send(chat, "Объявление должно содержать от 1 до 4000 символов.")
-            return
-
-        state["announcement"] = text
-        state["step"] = "announcement_confirm"
-
-        send(
-            chat,
-            "📢 ПРЕДПРОСМОТР ОБЪЯВЛЕНИЯ\n\n"
-            + text
-            + "\n\nОтправить это сообщение всем пользователям?",
-            inline([
-                [{
-                    "text": "✅ Отправить всем",
-                    "callback_data": "announce:confirm"
-                }],
-                [{
-                    "text": "❌ Отмена",
-                    "callback_data": "announce:cancel"
-                }]
-            ])
-        )
-        return
-
-    # Создание категории
-    if state and state.get("step") == "category_name":
-        if not is_admin(user):
-            states.pop(chat, None)
-            send(chat, "⛔ Доступ запрещён.")
-            return
-
-        if len(text) < 2 or len(text) > 40:
-            send(chat, "Название должно содержать от 2 до 40 символов.")
-            return
-
-        try:
-            with db() as con:
-                con.execute(
-                    "INSERT INTO categories(name) VALUES (?)",
-                    (text,)
-                )
-
-            states.pop(chat, None)
-            send(chat, "✅ Категория создана!")
-            admin_menu(chat)
-
-        except sqlite3.IntegrityError:
-            send(chat, "Такая категория уже существует.")
-
-        return
-
-    # Добавление названия товара
-    if state and state.get("step") == "product_name":
-        if not is_admin(user):
-            states.pop(chat, None)
-            send(chat, "⛔ Доступ запрещён.")
-            return
-
-        if len(text) < 2 or len(text) > 60:
-            send(chat, "Название должно содержать от 2 до 60 символов.")
-            return
-
-        state["name"] = text
-        state["description"] = ""
-        state["step"] = "product_price"
-
-        send(chat, "Введите цену товара в гривнах:")
-        return
-
-    # Добавление цены
-    if state and state.get("step") == "product_price":
-        if not is_admin(user):
-            states.pop(chat, None)
-            send(chat, "⛔ Доступ запрещён.")
-            return
-
-        try:
-            price = float(text.replace(",", "."))
-
-            if not 0 < price <= 1000000:
-                raise ValueError
-
-        except ValueError:
-            send(chat, "Введите правильную цену, например 100 или 49.50.")
-            return
-
-        state["price"] = price
-
-        with db() as con:
-            categories = con.execute(
-                "SELECT * FROM categories ORDER BY id"
-            ).fetchall()
-
-        if not categories:
-            states.pop(chat, None)
-            send(chat, "Сначала создайте категорию.")
-            return
-
-        state["step"] = "product_category"
-
-        rows = []
-
-        for cat in categories:
-            rows.append([{
-                "text": cat["name"],
-                "callback_data": f"savecat:{cat['id']}"
-            }])
-
-        send(
-            chat,
-            "В какую категорию добавить товар?",
-            inline(rows)
-        )
-        return
-
-    # Изменение цены
-    if state and state.get("step") == "edit_price":
-        if not is_admin(user):
-            states.pop(chat, None)
-            send(chat, "⛔ Доступ запрещён.")
-            return
-
-        try:
-            price = float(text.replace(",", "."))
-
-            if not 0 < price <= 1000000:
-                raise ValueError
-
-        except ValueError:
-            send(chat, "Введите правильную цену.")
-            return
-
-        with db() as con:
-            con.execute(
-                "UPDATE products SET price = ? WHERE id = ?",
-                (price, state["product_id"])
-            )
-
-        states.pop(chat, None)
-        send(chat, "✅ Цена успешно изменена!")
-        admin_menu(chat)
-        return
-
-    # Изменение названия
-    if state and state.get("step") == "edit_name":
-        if not is_admin(user):
-            states.pop(chat, None)
-            send(chat, "⛔ Доступ запрещён.")
-            return
-
-        if len(text) < 2 or len(text) > 60:
-            send(chat, "Название должно содержать от 2 до 60 символов.")
-            return
-
-        with db() as con:
-            con.execute(
-                "UPDATE products SET name = ? WHERE id = ?",
-                (text, state["product_id"])
-            )
-
-        states.pop(chat, None)
-        send(chat, "✅ Название изменено!")
-        admin_menu(chat)
-        return
-
-    # Количество игровой валюты
-    if state and state.get("step") == "currency_amount":
-        if not orders_enabled():
-            states.pop(chat, None)
-            send(
-                chat,
-                "⏸ Заказы временно приостановлены.\n"
-                "Попробуйте оформить заказ позже."
-            )
-            return
-
-        value = text.replace(",", ".")
-
-        if not re.fullmatch(r"\d{1,6}(\.\d{1,3})?", value):
-            send(
-                chat,
-                "Введите количество миллионов, например 2 или 2.5."
-            )
-            return
-
-        amount = float(value)
-
-        if not 0 < amount <= 100000:
-            send(chat, "Некорректное количество.")
-            return
-
-        total = round(amount * state["price"], 2)
-
-        try:
-            notify_admin(
-                f"🎮 Игровая валюта\n"
-                f"Товар: {state['name']}\n"
-                f"Количество: {amount:g} млн\n"
-                f"Цена за 1 млн: {state['price']:g} грн\n"
-                f"Сумма: {total:g} грн",
-                user
-            )
-
-        except Exception:
-            logging.exception("Не удалось отправить заказ")
-            send(chat, "Не удалось отправить заявку. Попробуйте позже.")
-            return
-
-        states.pop(chat, None)
-        send(chat, "✅ Заявка отправлена администратору!")
-        return
-
-    send(chat, "Используйте меню или введите /start.")
-
-
-# =============== CALLBACKS ===============
-
-def callback(c):
-    data = c.get("data", "")
-    chat = c["message"]["chat"]["id"]
-    user = c.get("from", {})
-
-    save_user(c["message"].get("chat", {}), user)
-    answer_callback(c["id"])
-
-    # Проверка административных действий
-    admin_prefixes = (
-        "a:",
-        "announce:",
-        "savecat:",
-        "del:",
-        "confirmdel:",
-        "edit:",
-        "catdel:",
-        "confirmcatdel:"
-    )
-
-    if data.startswith(admin_prefixes):
-        if not is_admin(user):
-            send(chat, "⛔ Доступ запрещён.")
-            return
-
-    if data == "home":
-        states.pop(chat, None)
-        main_menu(chat)
-        return
-
-    if data == "support":
-        send(
-            chat,
-            f"🛟 Поддержка\n\nСвяжитесь с администратором: https://t.me/{ADMIN}"
-        )
-        return
-
-    if data == "a:menu":
-        admin_menu(chat)
-        return
-
-    # Приостановка и возобновление заказов
-    if data == "a:toggle_orders":
-        if orders_enabled():
-            set_setting("orders_enabled", "0")
-            send(chat, "⏸ Заказы приостановлены.")
-        else:
-            set_setting("orders_enabled", "1")
-            send(chat, "▶️ Заказы снова включены!")
-
-        admin_menu(chat)
-        return
-
-    # Создание объявления
-    if data == "a:announce":
-        states[chat] = {"step": "announcement_text"}
-        send(
-            chat,
-            "📢 СОЗДАНИЕ ОБЪЯВЛЕНИЯ\n\n"
-            "Напишите текст объявления, которое нужно отправить всем пользователям:"
-        )
-        return
-
-    # Подтверждение рассылки
-    if data == "announce:confirm":
-        state = states.get(chat)
-
-        if not state or state.get("step") != "announcement_confirm":
-            send(chat, "Объявление не найдено. Создайте его заново.")
-            return
-
-        announcement = state.get("announcement", "")
-        states.pop(chat, None)
-
-        if not announcement:
-            send(chat, "Текст объявления пуст.")
-            admin_menu(chat)
-            return
-
-        send(chat, "📤 Начинаю рассылку. Это может занять некоторое время.")
-
-        try:
-            sent, failed = broadcast_message(
-                "📢 ОБЪЯВЛЕНИЕ\n\n" + announcement
-            )
-
-            send(
-                chat,
-                "✅ РАССЫЛКА ЗАВЕРШЕНА\n\n"
-                f"Успешно отправлено: {sent}\n"
-                f"Не удалось отправить: {failed}"
-            )
-
-        except Exception:
-            logging.exception("Ошибка рассылки")
-            send(chat, "❌ Ошибка при выполнении рассылки.")
-
-        admin_menu(chat)
-        return
-
-    # Отмена объявления
-    if data == "announce:cancel":
-        states.pop(chat, None)
-        send(chat, "❌ Создание объявления отменено.")
-        admin_menu(chat)
-        return
-
-    # Создание категории
-    if data == "a:addcat":
-        states[chat] = {"step": "category_name"}
-        send(chat, "Введите название новой категории:")
-        return
-
-    # Удаление категории: список
-    if data == "a:deletecat":
-        admin_categories(chat)
-        return
-
-    # Удаление категории: подтверждение
-    if data.startswith("catdel:"):
-        category_id = int(data.split(":")[1])
-
-        with db() as con:
-            category = con.execute(
-                "SELECT * FROM categories WHERE id = ?",
-                (category_id,)
-            ).fetchone()
-
-        if not category:
-            send(chat, "Категория не найдена.")
-            return
-
-        send(
-            chat,
-            f"Вы действительно хотите удалить категорию «{category['name']}» вместе со всеми её товарами?",
-            inline([
-                [{
-                    "text": "✅ Да, удалить",
-                    "callback_data": f"confirmcatdel:{category_id}"
-                }],
-                [{
-                    "text": "❌ Отмена",
-                    "callback_data": "a:deletecat"
-                }]
-            ])
-        )
-        return
-
-    # Удаление категории: выполнение
-    if data.startswith("confirmcatdel:"):
-        category_id = int(data.split(":")[1])
-
-        with db() as con:
-            category = con.execute(
-                "SELECT * FROM categories WHERE id = ?",
-                (category_id,)
-            ).fetchone()
-
-            if not category:
-                send(chat, "Категория уже удалена.")
-                return
-
-            con.execute(
-                "DELETE FROM products WHERE category_id = ?",
-                (category_id,)
-            )
-
-            con.execute(
-                "DELETE FROM categories WHERE id = ?",
-                (category_id,)
-            )
-
-        states.pop(chat, None)
-        send(chat, "✅ Категория и все её товары удалены.")
-        admin_menu(chat)
-        return
-
-    # Добавление товара
-    if data == "a:addproduct":
-        states[chat] = {"step": "product_name"}
-        send(chat, "Введите название товара:")
-        return
-
-    # Список товаров
-    if data == "a:list":
-        with db() as con:
-            products = con.execute("""
-                SELECT p.*, c.name AS category
-                FROM products p
-                LEFT JOIN categories c ON c.id = p.category_id
-                ORDER BY c.id, p.id
-            """).fetchall()
-
-        if not products:
-            send(chat, "Список товаров пуст.")
-            return
-
-        result = "📦 ВСЕ ТОВАРЫ\n\n"
-
-        for p in products:
-            result += (
-                f"ID: {p['id']}\n"
-                f"Категория: {p['category'] or 'Без категории'}\n"
-                f"Название: {p['name']}\n"
-                f"Цена: {p['price']:g} грн\n"
-                f"Тип: {p['kind']}\n\n"
-            )
-
-        send(chat, result[:4000])
-        return
-
-    # Изменение цены товара
-    if data == "a:edit":
-        admin_products(chat, "edit")
-        return
-
-    if data.startswith("edit:"):
-        product_id = int(data.split(":")[1])
-
-        with db() as con:
-            p = con.execute(
-                "SELECT * FROM products WHERE id = ?",
-                (product_id,)
-            ).fetchone()
-
-        if not p:
-            send(chat, "Товар не найден.")
-            return
-
-        states[chat] = {
-            "step": "edit_price",
-            "product_id": product_id
-        }
-
-        send(
-            chat,
-            f"Товар: {p['name']}\n"
-            f"Текущая цена: {p['price']:g} грн\n\n"
-            "Введите новую цену:"
-        )
-        return
-
-    # Удаление товара
-    if data == "a:delete":
-        admin_products(chat, "del")
-        return
-
-    if data.startswith("del:"):
-        product_id = int(data.split(":")[1])
-
-        with db() as con:
-            p = con.execute(
-                "SELECT * FROM products WHERE id = ?",
-                (product_id,)
-            ).fetchone()
-
-        if not p:
-            send(chat, "Товар уже не существует.")
-            return
-
-        send(
-            chat,
-            f"Вы действительно хотите удалить товар «{p['name']}»?",
-            inline([
-                [{
-                    "text": "✅ Да, удалить",
-                    "callback_data": f"confirmdel:{product_id}"
-                }],
-                [{
-                    "text": "❌ Отмена",
-                    "callback_data": "a:menu"
-                }]
-            ])
-        )
-        return
-
-    # Подтверждение удаления товара
-    if data.startswith("confirmdel:"):
-        product_id = int(data.split(":")[1])
-
-        with db() as con:
-            result = con.execute(
-                "DELETE FROM products WHERE id = ?",
-                (product_id,)
-            )
-
-        if result.rowcount:
-            send(chat, "✅ Товар удалён.")
-        else:
-            send(chat, "Товар не найден.")
-
-        admin_menu(chat)
-        return
-
-    # Сохранение товара в категорию
-    if data.startswith("savecat:"):
-        state = states.get(chat)
-
-        if not state or state.get("step") != "product_category":
-            send(chat, "Добавление товара устарело. Начните заново.")
-            return
-
-        category_id = int(data.split(":")[1])
-
-        with db() as con:
-            category = con.execute(
-                "SELECT id FROM categories WHERE id = ?",
-                (category_id,)
-            ).fetchone()
-
-            if not category:
-                send(chat, "Категория не найдена.")
-                return
-
-            con.execute("""
-                INSERT INTO products
-                (category_id, name, description, price, kind)
-                VALUES (?, ?, '', ?, 'normal')
-            """, (
-                category_id,
-                state["name"],
-                state["price"]
-            ))
-
-        states.pop(chat, None)
-        send(chat, "✅ Товар добавлен в категорию!")
-        admin_menu(chat)
-        return
-
-    # Открытие категории
-    if data.startswith("cat:"):
-        category_id = int(data.split(":")[1])
-        product_list(chat, category_id)
-        return
-
-    # Открытие товара
-    if data.startswith("p:"):
-        product_id = int(data.split(":")[1])
-
-        with db() as con:
-            p = con.execute(
-                "SELECT * FROM products WHERE id = ?",
-                (product_id,)
-            ).fetchone()
-
-        if not p:
-            send(chat, "Товар не найден.")
-            return
-
-        description = (p["description"] or "").strip()
-
-        product_text = f"🛍 {p['name']}\n\n"
-
-        if description:
-            product_text += description + "\n\n"
-
-        product_text += f"💰 Цена: {p['price']:g} грн"
-
-        send(
-            chat,
-            product_text,
-            inline([[
-                {
-                    "text": "🛒 Заказать",
-                    "callback_data": f"order:{product_id}"
-                }
-            ]])
-        )
-        return
-
-    # Оформление заказа
-    if data.startswith("order:"):
-        if not orders_enabled():
-            states.pop(chat, None)
-            send(
-                chat,
-                "⏸ Заказы временно приостановлены.\n"
-                "Попробуйте оформить заказ позже."
-            )
-            return
-
-        product_id = int(data.split(":")[1])
-
-        with db() as con:
-            p = con.execute(
-                "SELECT * FROM products WHERE id = ?",
-                (product_id,)
-            ).fetchone()
-
-        if not p:
-            send(chat, "Товар не найден.")
-            return
-
-        if p["kind"] == "currency":
-            states[chat] = {
-                "step": "currency_amount",
-                "name": p["name"],
-                "price": p["price"]
-            }
-
-            send(
-                chat,
-                f"{p['name']}\n"
-                f"Цена за 1 млн: {p['price']:g} грн.\n\n"
-                "Введите количество миллионов:"
-            )
-            return
-
-        try:
-            notify_admin(
-                f"Товар: {p['name']}\n"
-                f"Цена: {p['price']:g} грн",
-                user
-            )
-
-        except Exception:
-            logging.exception("Не удалось отправить заказ")
-            send(chat, "Не удалось отправить заявку. Попробуйте позже.")
-            return
-
-        send(chat, "✅ Заявка отправлена администратору!")
-        return
-
-
-# =============== SET WEBHOOK ===============
-
-if URL:
-    try:
-        tg("setWebhook", {
-            "url": URL + "/webhook/" + SECRET,
-            "allowed_updates": ["message", "callback_query"]
+# ================= ЗАПУСК =================
+
+if __name__ == "__main__":
+    if URL:
+        result = tg("setWebhook", {
+            "url": URL + "/webhook",
+            "secret_token": SECRET
         })
+        logging.info("Webhook setup: %s", result)
 
-        logging.info("Webhook configured")
-
-    except Exception:
-        logging.exception("Webhook setup failed")
+    port = int(os.environ.get("PORT", 10000))
+    app.run(host="0.0.0.0", port=port)
